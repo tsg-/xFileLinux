@@ -450,6 +450,9 @@ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
 			bio_put(bio);
 			goto zero_tail;
 		}
+		/* iouring_dmabuf is set in bio_iov_iter_get_pages() */
+		if (bio->iouring_dmabuf)
+			bio->dmabuf_offset = dio->size;
 
 		n = bio->bi_iter.bi_size;
 		if (WARN_ON_ONCE((bio_opf & REQ_ATOMIC) && n != length)) {
