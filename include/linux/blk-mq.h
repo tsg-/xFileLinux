@@ -1183,4 +1183,11 @@ static inline int blk_rq_map_sg(struct request *rq, struct scatterlist *sglist)
 }
 void blk_dump_rq_flags(struct request *, char *);
 
+static inline bool blk_rq_use_dmabuf(struct request *req)
+{
+	if (req->bio && req->bio->iouring_dmabuf)
+		return true;
+	return false;
+}
+
 #endif /* BLK_MQ_H */
