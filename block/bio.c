@@ -1086,6 +1086,8 @@ void bio_iov_bvec_set(struct bio *bio, const struct iov_iter *iter)
 	bio->bi_iter.bi_size = iov_iter_count(iter);
 	bio_set_flag(bio, BIO_CLONED);
 	bio->iouring_dmabuf = iter->iouring_dmabuf;
+	if (bio->iouring_dmabuf)
+		bio->bi_opf |= REQ_NOMERGE;
 }
 
 static int bio_iov_add_folio(struct bio *bio, struct folio *folio, size_t len,
