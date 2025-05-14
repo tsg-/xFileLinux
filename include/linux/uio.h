@@ -80,6 +80,7 @@ struct iov_iter {
 		u8 folioq_slot;
 		loff_t xarray_start;
 	};
+	struct io_uring_dma_buf *iouring_dmabuf;
 };
 
 typedef __u16 uio_meta_flags_t;

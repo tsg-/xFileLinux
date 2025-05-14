@@ -4,6 +4,7 @@
 
 #include <linux/io_uring_types.h>
 #include <linux/lockdep.h>
+#include <linux/io_uring.h>
 
 #define IO_VEC_CACHE_SOFT_CAP		256
 
@@ -31,6 +32,7 @@ enum {
 struct io_mapped_ubuf {
 	u64		ubuf;
 	unsigned int	len;
+	struct io_uring_dma_buf *iouring_dmabuf;
 	unsigned int	nr_bvecs;
 	unsigned int    folio_shift;
 	refcount_t	refs;

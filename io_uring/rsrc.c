@@ -138,6 +138,8 @@ static void io_buffer_unmap(struct io_ring_ctx *ctx, struct io_mapped_ubuf *imu)
 	if (imu->acct_pages)
 		io_unaccount_mem(ctx, imu->acct_pages);
 	imu->release(imu->priv);
+	if (imu->iouring_dmabuf)
+		io_uring_release_dmabuf(imu->iouring_dmabuf);
 	io_free_imu(ctx, imu);
 }
 
@@ -824,6 +826,7 @@ static struct io_rsrc_node *io_sqe_buffer_register(struct io_ring_ctx *ctx,
 	imu->priv = imu;
 	imu->is_kbuf = false;
 	imu->dir = IO_IMU_DEST | IO_IMU_SOURCE;
+	imu->iouring_dmabuf = NULL;
 	if (coalesced)
 		imu->folio_shift = data.folio_shift;
 	refcount_set(&imu->refs, 1);
@@ -971,6 +974,7 @@ int io_buffer_register_bvec(struct io_uring_cmd *cmd, struct request *rq,
 	imu->priv = rq;
 	imu->is_kbuf = true;
 	imu->dir = 1 << rq_data_dir(rq);
+	imu->iouring_dmabuf = NULL;
 
 	bvec = imu->bvec;
 	rq_for_each_bvec(bv, rq, rq_iter)

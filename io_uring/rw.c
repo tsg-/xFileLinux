@@ -286,6 +286,11 @@ static int __io_prep_rw(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	rw->len = READ_ONCE(sqe->len);
 	rw->flags = READ_ONCE(sqe->rw_flags);
 
+	/* the DMA opcodes reuse the attribute bytes for fd_dma_buf */
+	if (req->opcode == IORING_OP_READ_DMA ||
+	    req->opcode == IORING_OP_WRITE_DMA)
+		return 0;
+
 	attr_type_mask = READ_ONCE(sqe->attr_type_mask);
 	if (attr_type_mask) {
 		u64 attr_ptr;
@@ -429,6 +434,32 @@ int io_prep_writev_fixed(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	if (unlikely(ret))
 		return ret;
 	return io_rw_prep_reg_vec(req);
+}
+
+static int io_prep_rw_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe,
+			  int ddir)
+{
+	struct io_async_rw *io;
+	int ret;
+
+	ret = __io_prep_rw(req, sqe, ddir);
+	if (unlikely(ret))
+		return ret;
+
+	io = req->async_data;
+	io->dmabuf_fd = READ_ONCE(sqe->fd_dma_buf);
+	io->dmabuf_offset = READ_ONCE(sqe->dmabuf_offset);
+	return 0;
+}
+
+int io_prep_read_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+	return io_prep_rw_dma(req, sqe, ITER_DEST);
+}
+
+int io_prep_write_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+	return io_prep_rw_dma(req, sqe, ITER_SOURCE);
 }
 
 /*
@@ -1217,6 +1248,70 @@ int io_write_fixed(struct io_kiocb *req, unsigned int issue_flags)
 	int ret;
 
 	ret = io_init_rw_fixed(req, issue_flags, ITER_SOURCE);
+	if (unlikely(ret))
+		return ret;
+
+	return io_write(req, issue_flags);
+}
+
+static int io_rw_set_dmabuf(struct io_kiocb *req, unsigned int issue_flags)
+{
+	struct io_async_rw *io = req->async_data;
+	struct io_uring_dma_buf *dmabuf;
+	struct io_mapped_ubuf *imu;
+	int ret = 0;
+
+	io_ring_submit_lock(req->ctx, issue_flags);
+	imu = req->buf_node->buf;
+	dmabuf = imu->iouring_dmabuf;
+	if (dmabuf) {
+		if (dmabuf->dmabuf_fd != io->dmabuf_fd) {
+			pr_warn_ratelimited("READ/WRITE DMA can't use different dmabuf_fd\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		dmabuf->dmabuf_offset = io->dmabuf_offset;
+	} else {
+		dmabuf = kmalloc(sizeof(*dmabuf), GFP_KERNEL);
+		if (!dmabuf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+
+		dmabuf->dmabuf_fd = io->dmabuf_fd;
+		dmabuf->dmabuf_offset = io->dmabuf_offset;
+
+		imu->iouring_dmabuf = dmabuf;
+	}
+
+	io->iter.iouring_dmabuf = dmabuf;
+out:
+	io_ring_submit_unlock(req->ctx, issue_flags);
+	return ret;
+}
+
+int io_read_dma(struct io_kiocb *req, unsigned int issue_flags)
+{
+	int ret;
+
+	ret = io_init_rw_fixed(req, issue_flags, ITER_DEST);
+	if (unlikely(ret))
+		return ret;
+	ret = io_rw_set_dmabuf(req, issue_flags);
+	if (unlikely(ret))
+		return ret;
+
+	return io_read(req, issue_flags);
+}
+
+int io_write_dma(struct io_kiocb *req, unsigned int issue_flags)
+{
+	int ret;
+
+	ret = io_init_rw_fixed(req, issue_flags, ITER_SOURCE);
+	if (unlikely(ret))
+		return ret;
+	ret = io_rw_set_dmabuf(req, issue_flags);
 	if (unlikely(ret))
 		return ret;
 
