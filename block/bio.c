@@ -282,6 +282,8 @@ void bio_init(struct bio *bio, struct block_device *bdev, struct bio_vec *table,
 	bio->bi_max_vecs = max_vecs;
 	bio->bi_io_vec = table;
 	bio->bi_pool = NULL;
+	bio->dmabuf_offset = 0;
+	bio->iouring_dmabuf = NULL;
 }
 EXPORT_SYMBOL(bio_init);
 
@@ -1083,6 +1085,7 @@ void bio_iov_bvec_set(struct bio *bio, const struct iov_iter *iter)
 	bio->bi_iter.bi_bvec_done = iter->iov_offset;
 	bio->bi_iter.bi_size = iov_iter_count(iter);
 	bio_set_flag(bio, BIO_CLONED);
+	bio->iouring_dmabuf = iter->iouring_dmabuf;
 }
 
 static int bio_iov_add_folio(struct bio *bio, struct folio *folio, size_t len,

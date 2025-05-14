@@ -3,6 +3,7 @@
 #define IOU_RSRC_H
 
 #include <linux/lockdep.h>
+#include <linux/io_uring.h>
 
 enum {
 	IORING_RSRC_FILE		= 0,
@@ -23,6 +24,7 @@ struct io_rsrc_node {
 struct io_mapped_ubuf {
 	u64		ubuf;
 	unsigned int	len;
+	struct io_uring_dma_buf *iouring_dmabuf;
 	unsigned int	nr_bvecs;
 	unsigned int    folio_shift;
 	refcount_t	refs;

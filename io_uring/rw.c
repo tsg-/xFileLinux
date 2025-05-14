@@ -305,6 +305,11 @@ static int io_prep_rw(struct io_kiocb *req, const struct io_uring_sqe *sqe,
 	if (unlikely(ret))
 		return ret;
 
+	/* the DMA opcodes reuse the attribute bytes for fd_dma_buf */
+	if (req->opcode == IORING_OP_READ_DMA ||
+	    req->opcode == IORING_OP_WRITE_DMA)
+		return 0;
+
 	attr_type_mask = READ_ONCE(sqe->attr_type_mask);
 	if (attr_type_mask) {
 		u64 attr_ptr;
@@ -390,6 +395,55 @@ int io_prep_read_fixed(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 int io_prep_write_fixed(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 {
 	return io_prep_rw_fixed(req, sqe, ITER_SOURCE);
+}
+
+static int io_prep_rw_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe,
+			  int ddir)
+{
+	struct io_uring_dma_buf *dmabuf;
+	struct io_mapped_ubuf *imu;
+	struct io_async_rw *io;
+	unsigned int dmabuf_offset;
+	int fd, ret;
+
+	ret = io_prep_rw_fixed(req, sqe, ddir);
+	if (unlikely(ret))
+		return ret;
+
+	fd = READ_ONCE(sqe->fd_dma_buf);
+	dmabuf_offset = READ_ONCE(sqe->dmabuf_offset);
+	imu = req->buf_node->buf;
+	dmabuf = imu->iouring_dmabuf;
+	if (dmabuf) {
+		if (dmabuf->dmabuf_fd != fd) {
+			pr_warn_ratelimited("READ/WRITE DMA can't use different dmabuf_fd\n");
+			return -EINVAL;
+		}
+		dmabuf->dmabuf_offset = dmabuf_offset;
+	} else {
+		dmabuf = kmalloc(sizeof(*dmabuf), GFP_KERNEL);
+		if (!dmabuf)
+			return -ENOMEM;
+
+		dmabuf->dmabuf_fd = fd;
+		dmabuf->dmabuf_offset = dmabuf_offset;
+
+		imu->iouring_dmabuf = dmabuf;
+	}
+
+	io = req->async_data;
+	io->iter.iouring_dmabuf = dmabuf;
+	return 0;
+}
+
+int io_prep_read_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+	return io_prep_rw_dma(req, sqe, ITER_DEST);
+}
+
+int io_prep_write_dma(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+	return io_prep_rw_dma(req, sqe, ITER_SOURCE);
 }
 
 /*
