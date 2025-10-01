@@ -2610,7 +2610,7 @@ static void lru_add_page_tail(struct page *head, struct page *tail,
 }
 
 static void __split_huge_page_tail(struct folio *folio, int tail,
-		struct lruvec *lruvec, struct list_head *list)
+		struct lruvec *lruvec, struct list_head *list, bool unmapped)
 {
 	struct page *head = &folio->page;
 	struct page *page_tail = head + tail;
@@ -2661,9 +2661,10 @@ static void __split_huge_page_tail(struct folio *folio, int tail,
 
 	/*
 	 * page->private should not be set in tail pages. Fix up and warn once
-	 * if private is unexpectedly set.
+	 * if private is unexpectedly set. Device-private pages keep
+	 * zone_device_data (which aliases ->private), so skip when unmapped.
 	 */
-	if (unlikely(page_tail->private)) {
+	if (!unmapped && unlikely(page_tail->private)) {
 		VM_WARN_ON_ONCE_PAGE(true, page_tail);
 		page_tail->private = 0;
 	}
@@ -2697,15 +2698,16 @@ static void __split_huge_page_tail(struct folio *folio, int tail,
 	 * pages to show after the currently processed elements - e.g.
 	 * migrate_pages
 	 */
-	lru_add_page_tail(head, page_tail, lruvec, list);
+	if (!unmapped)
+		lru_add_page_tail(head, page_tail, lruvec, list);
 }
 
 static void __split_huge_page(struct page *page, struct list_head *list,
-		pgoff_t end, struct address_space *mapping)
+		pgoff_t end, struct address_space *mapping, bool unmapped)
 {
 	struct folio *folio = page_folio(page);
 	struct page *head = &folio->page;
-	struct lruvec *lruvec;
+	struct lruvec *lruvec = NULL;
 	struct address_space *swap_cache = NULL;
 	unsigned long offset = 0;
 	unsigned int nr = thp_nr_pages(head);
@@ -2721,12 +2723,18 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 	}
 
 	/* lock lru list/PageCompound, ref frozen by page_ref_freeze */
-	lruvec = folio_lruvec_lock(folio);
+	if (!unmapped)
+		lruvec = folio_lruvec_lock(folio);
 
 	ClearPageHasHWPoisoned(head);
 
 	for (i = nr - 1; i >= 1; i--) {
-		__split_huge_page_tail(folio, i, lruvec, list);
+		__split_huge_page_tail(folio, i, lruvec, list, unmapped);
+		if (unmapped) {
+			/* notify the device driver of each new sub-folio */
+			zone_device_private_split_cb(folio, page_folio(head + i));
+			continue;
+		}
 		/* Some pages can be beyond EOF: drop them from page cache */
 		if (head[i].index >= end) {
 			struct folio *tail = page_folio(head + i);
@@ -2748,7 +2756,8 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 	}
 
 	ClearPageCompound(head);
-	unlock_page_lruvec(lruvec);
+	if (!unmapped)
+		unlock_page_lruvec(lruvec);
 	/* Caller disabled irqs, so they are still disabled here */
 
 	split_page_owner(head, nr);
@@ -2768,6 +2777,12 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 		xa_unlock(&head->mapping->i_pages);
 	}
 	local_irq_enable();
+
+	if (unmapped) {
+		/* finalise the split for the device driver and stop here */
+		zone_device_private_split_cb(folio, NULL);
+		return;
+	}
 
 	if (nr_dropped)
 		shmem_uncharge(head->mapping->host, nr_dropped);
@@ -2838,7 +2853,8 @@ bool can_split_folio(struct folio *folio, int *pextra_pins)
  * Returns -EBUSY if the page is pinned or if anon_vma disappeared from under
  * us.
  */
-int split_huge_page_to_list(struct page *page, struct list_head *list)
+int __split_huge_page_to_list_to_order(struct page *page, struct list_head *list,
+				       unsigned int new_order, bool unmapped)
 {
 	struct folio *folio = page_folio(page);
 	struct deferred_split *ds_queue = get_deferred_split_queue(folio);
@@ -2852,6 +2868,10 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_large(folio), folio);
+
+	/* The backported splitter only supports splitting to order 0. */
+	if (new_order != 0)
+		return -EINVAL;
 
 	is_hzp = is_huge_zero_page(&folio->page);
 	if (is_hzp) {
@@ -2878,14 +2898,16 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 		 * is taken to serialise against parallel split or collapse
 		 * operations.
 		 */
-		anon_vma = folio_get_anon_vma(folio);
-		if (!anon_vma) {
-			ret = -EBUSY;
-			goto out;
+		if (!unmapped) {
+			anon_vma = folio_get_anon_vma(folio);
+			if (!anon_vma) {
+				ret = -EBUSY;
+				goto out;
+			}
+			anon_vma_lock_write(anon_vma);
 		}
 		end = -1;
 		mapping = NULL;
-		anon_vma_lock_write(anon_vma);
 	} else {
 		gfp_t gfp;
 
@@ -2937,7 +2959,8 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 		goto out_unlock;
 	}
 
-	unmap_folio(folio);
+	if (!unmapped)
+		unmap_folio(folio);
 
 	/* block interrupt reentry in xa_lock and spinlock */
 	local_irq_disable();
@@ -2977,7 +3000,7 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 			}
 		}
 
-		__split_huge_page(page, list, end, mapping);
+		__split_huge_page(page, list, end, mapping, unmapped);
 		/* __split_huge_page() dropped the i_mmap lock */
 		mapping = NULL;
 		ret = 0;
@@ -2987,7 +3010,8 @@ fail:
 		if (mapping)
 			xas_unlock(&xas);
 		local_irq_enable();
-		remap_page(folio, folio_nr_pages(folio));
+		if (!unmapped)
+			remap_page(folio, folio_nr_pages(folio));
 		ret = -EAGAIN;
 	}
 
@@ -3004,6 +3028,11 @@ out:
 	xas_destroy(&xas);
 	count_vm_event(!ret ? THP_SPLIT_PAGE : THP_SPLIT_PAGE_FAILED);
 	return ret;
+}
+
+int split_huge_page_to_list(struct page *page, struct list_head *list)
+{
+	return __split_huge_page_to_list_to_order(page, list, 0, false);
 }
 
 /*
