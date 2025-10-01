@@ -1464,8 +1464,12 @@ void page_remove_rmap(struct page *page, struct vm_area_struct *vma,
 		 * Queue anon THP for deferred split if at least one
 		 * page of the folio is unmapped and at least one page
 		 * is still mapped.
+		 *
+		 * Device private folios do not support deferred splitting and
+		 * shrinker based scanning of the folios to free.
 		 */
-		if (folio_test_pmd_mappable(folio) && folio_test_anon(folio))
+		if (folio_test_pmd_mappable(folio) && folio_test_anon(folio) &&
+		    !folio_is_device_private(folio))
 			if (!compound || nr < nr_pmdmapped)
 				deferred_split_folio(folio);
 	}
