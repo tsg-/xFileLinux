@@ -60,6 +60,7 @@ static int migrate_vma_collect_pmd(pmd_t *pmdp,
 				   struct mm_walk *walk)
 {
 	struct migrate_vma *migrate = walk->private;
+	struct page *fault_page = migrate->fault_page;
 	struct vm_area_struct *vma = walk->vma;
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long addr = start, unmapped = 0;
@@ -88,11 +89,16 @@ again:
 
 			get_page(page);
 			spin_unlock(ptl);
+			/* FIXME: we don't expect THP for fault_page */
+			if (WARN_ON_ONCE(fault_page == page))
+				return migrate_vma_collect_skip(start, end,
+								walk);
 			if (unlikely(!trylock_page(page)))
 				return migrate_vma_collect_skip(start, end,
 								walk);
 			ret = split_huge_page(page);
-			unlock_page(page);
+			if (fault_page != page)
+				unlock_page(page);
 			put_page(page);
 			if (ret)
 				return migrate_vma_collect_skip(start, end,
@@ -190,7 +196,7 @@ again:
 		 * optimisation to avoid walking the rmap later with
 		 * try_to_migrate().
 		 */
-		if (trylock_page(page)) {
+		if (fault_page == page || trylock_page(page)) {
 			bool anon_exclusive;
 			pte_t swp_pte;
 
@@ -202,7 +208,8 @@ again:
 
 				if (page_try_share_anon_rmap(page)) {
 					set_pte_at(mm, addr, ptep, pte);
-					unlock_page(page);
+					if (fault_page != page)
+						unlock_page(page);
 					put_page(page);
 					mpfn = 0;
 					goto next;
@@ -423,7 +430,8 @@ static unsigned long migrate_device_unmap(unsigned long *src_pfns,
 		remove_migration_ptes(folio, folio, false);
 
 		src_pfns[i] = 0;
-		folio_unlock(folio);
+		if (fault_page != page)
+			folio_unlock(folio);
 		folio_put(folio);
 		restore--;
 	}
@@ -531,6 +539,8 @@ int migrate_vma_setup(struct migrate_vma *args)
 	if (!args->src || !args->dst)
 		return -EINVAL;
 	if (args->fault_page && !is_device_private_page(args->fault_page))
+		return -EINVAL;
+	if (args->fault_page && !PageLocked(args->fault_page))
 		return -EINVAL;
 
 	memset(args->src, 0, sizeof(*args->src) * nr_pages);
@@ -815,8 +825,10 @@ EXPORT_SYMBOL(migrate_vma_pages);
  * Drivers must ensure copying of page data is complete and visible to the CPU
  * before calling this.
  */
-void migrate_device_finalize(unsigned long *src_pfns,
-			unsigned long *dst_pfns, unsigned long npages)
+static void __migrate_device_finalize(unsigned long *src_pfns,
+				     unsigned long *dst_pfns,
+				     unsigned long npages,
+				     struct page *fault_page)
 {
 	unsigned long i;
 
@@ -830,6 +842,7 @@ void migrate_device_finalize(unsigned long *src_pfns,
 
 		if (!page) {
 			if (dst) {
+				WARN_ON_ONCE(fault_page == newpage);
 				folio_unlock(dst);
 				folio_put(dst);
 			}
@@ -840,6 +853,7 @@ void migrate_device_finalize(unsigned long *src_pfns,
 
 		if (!(src_pfns[i] & MIGRATE_PFN_MIGRATE) || !dst) {
 			if (dst) {
+				WARN_ON_ONCE(fault_page == newpage);
 				folio_unlock(dst);
 				folio_put(dst);
 			}
@@ -849,14 +863,32 @@ void migrate_device_finalize(unsigned long *src_pfns,
 		if (!folio_is_zone_device(dst))
 			folio_add_lru(dst);
 		remove_migration_ptes(src, dst, false);
-		folio_unlock(src);
+		if (fault_page != page)
+			folio_unlock(src);
 		folio_put(src);
 
 		if (dst != src) {
+			WARN_ON_ONCE(fault_page == newpage);
 			folio_unlock(dst);
 			folio_put(dst);
 		}
 	}
+}
+
+/*
+ * migrate_device_finalize() - complete page migration
+ * @src_pfns: src_pfns returned from migrate_device_range()
+ * @dst_pfns: array of pfns allocated by the driver to migrate memory to
+ * @npages: number of pages in the range
+ *
+ * Completes migration of the page by removing special migration entries.
+ * Drivers must ensure copying of page data is complete and visible to the CPU
+ * before calling this.
+ */
+void migrate_device_finalize(unsigned long *src_pfns,
+			unsigned long *dst_pfns, unsigned long npages)
+{
+	return __migrate_device_finalize(src_pfns, dst_pfns, npages, NULL);
 }
 EXPORT_SYMBOL(migrate_device_finalize);
 
