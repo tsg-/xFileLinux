@@ -151,7 +151,7 @@ static struct bio *bounce_clone_bio(struct bio *bio_src)
 	 * We can't do that anymore, because:
 	 *
 	 *  - The point of cloning the biovec is to produce a bio with a biovec
-	 *    the caller can modify: bi_idx and bi_bvec_done should be 0.
+	 *    the caller can modify: bi_idx and bi_offset should be 0.
 	 *
 	 *  - The original bio could've had more than BIO_MAX_VECS biovecs; if
 	 *    we tried to clone the whole thing bio_alloc_bioset() would fail.
