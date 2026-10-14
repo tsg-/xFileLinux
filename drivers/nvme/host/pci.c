@@ -667,7 +667,7 @@ bad_sgl:
 	return BLK_STS_IOERR;
 }
 
-static void nvme_pci_sgl_set_data(struct nvme_sgl_desc *sge,
+static void nvme_pci_sg_set_sgl(struct nvme_sgl_desc *sge,
 		struct scatterlist *sg)
 {
 	sge->addr = cpu_to_le64(sg_dma_address(sg));
@@ -698,7 +698,7 @@ static blk_status_t nvme_pci_setup_sgls(struct nvme_dev *dev,
 	cmd->flags = NVME_CMD_SGL_METABUF;
 
 	if (entries == 1) {
-		nvme_pci_sgl_set_data(&cmd->dptr.sgl, sg);
+		nvme_pci_sg_set_sgl(&cmd->dptr.sgl, sg);
 		return BLK_STS_OK;
 	}
 
@@ -721,7 +721,7 @@ static blk_status_t nvme_pci_setup_sgls(struct nvme_dev *dev,
 
 	nvme_pci_sgl_set_seg(&cmd->dptr.sgl, sgl_dma, entries);
 	do {
-		nvme_pci_sgl_set_data(&sg_list[i++], sg);
+		nvme_pci_sg_set_sgl(&sg_list[i++], sg);
 		sg = sg_next(sg);
 	} while (--entries > 0);
 
