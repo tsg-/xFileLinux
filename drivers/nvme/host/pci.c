@@ -813,6 +813,154 @@ free_prps:
 	return BLK_STS_RESOURCE;
 }
 
+static void nvme_pci_sgl_set_dma(struct nvme_sgl_desc *sge, dma_addr_t addr,
+		u32 len)
+{
+	sge->addr = cpu_to_le64(addr);
+	sge->length = cpu_to_le32(len);
+	sge->type = NVME_SGL_FMT_DATA_DESC << 4;
+}
+
+static unsigned int nvme_pci_dmabuf_sgl_nents(struct request *req)
+{
+	struct bio *bio = req->bio;
+	struct nvme_dmabuf_map *map = to_nvme_dmabuf_map(bio->bi_dmabuf_map);
+	struct scatterlist *sg;
+	unsigned long tmp;
+	size_t offset = bio->bi_iter.bi_bvec_done;
+	size_t remaining = blk_rq_payload_bytes(req);
+	unsigned int nents = 0;
+
+	for_each_sgtable_dma_sg(map->sgt, sg, tmp) {
+		size_t sg_len = sg_dma_len(sg);
+
+		if (!remaining)
+			break;
+		if (offset >= sg_len) {
+			offset -= sg_len;
+			continue;
+		}
+
+		sg_len -= offset;
+		offset = 0;
+
+		do {
+			size_t chunk = min(remaining, sg_len);
+
+			nents++;
+			sg_len -= chunk;
+			remaining -= chunk;
+		} while (sg_len && remaining);
+	}
+
+	if (unlikely(remaining))
+		return 0;
+
+	return nents;
+}
+
+static blk_status_t nvme_rq_setup_dmabuf_sgl(struct nvme_dev *dev,
+		struct request *req, struct nvme_rw_command *cmnd,
+		unsigned int entries)
+{
+	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_dmabuf_map *map = nvme_req_to_map(req);
+	struct nvme_sgl_desc *sg_list = &cmnd->dptr.sgl;
+	size_t offset = req->bio->bi_iter.bi_bvec_done;
+	size_t remaining = blk_rq_payload_bytes(req);
+	bool pooled = entries > 1;
+	struct dma_pool *pool = NULL;
+	dma_addr_t sgl_dma = 0;
+	unsigned int mapped = 0;
+	struct scatterlist *sg;
+	unsigned long tmp;
+
+	if (!entries)
+		return BLK_STS_IOERR;
+
+	cmnd->flags = NVME_CMD_SGL_METABUF;
+
+	/* entries == 1 fits in the inline descriptor; more needs a pool. */
+	if (pooled) {
+		if (entries <= (256 / sizeof(*sg_list))) {
+			pool = dev->prp_small_pool;
+			iod->nr_allocations = 0;
+		} else {
+			pool = dev->prp_page_pool;
+			iod->nr_allocations = 1;
+		}
+
+		sg_list = dma_pool_alloc(pool, GFP_ATOMIC, &sgl_dma);
+		if (!sg_list) {
+			iod->nr_allocations = -1;
+			return BLK_STS_RESOURCE;
+		}
+		iod->list[0].sg_list = sg_list;
+		iod->first_dma = sgl_dma;
+	}
+
+	for_each_sgtable_dma_sg(map->sgt, sg, tmp) {
+		size_t sg_len = sg_dma_len(sg);
+		dma_addr_t addr = sg_dma_address(sg);
+
+		if (!remaining)
+			break;
+		if (offset >= sg_len) {
+			offset -= sg_len;
+			continue;
+		}
+
+		addr += offset;
+		sg_len -= offset;
+		offset = 0;
+
+		do {
+			u32 chunk = min_t(size_t, remaining, sg_len);
+
+			if (WARN_ON_ONCE(mapped == entries))
+				goto err_free;
+			nvme_pci_sgl_set_dma(&sg_list[mapped++], addr, chunk);
+
+			addr += chunk;
+			sg_len -= chunk;
+			remaining -= chunk;
+		} while (sg_len && remaining);
+	}
+
+	if (unlikely(remaining))
+		goto err_free;
+
+	if (pooled)
+		nvme_pci_sgl_set_seg(&cmnd->dptr.sgl, sgl_dma, mapped);
+	return BLK_STS_OK;
+err_free:
+	if (pooled) {
+		dma_pool_free(pool, sg_list, sgl_dma);
+		iod->nr_allocations = -1;
+	}
+	return BLK_STS_IOERR;
+}
+
+static blk_status_t nvme_rq_setup_dmabuf(struct nvme_dev *dev,
+		struct request *req, struct nvme_rw_command *cmnd)
+{
+	struct nvme_queue *nvmeq = req->mq_hctx->driver_data;
+	unsigned int entries;
+	size_t avg_seg;
+
+	if (!nvmeq->qid || !sgl_threshold ||
+	    !nvme_ctrl_sgl_supported(&dev->ctrl))
+		return nvme_rq_setup_dmabuf_map(dev, req, cmnd);
+
+	entries = nvme_pci_dmabuf_sgl_nents(req);
+	avg_seg = entries ?
+		DIV_ROUND_UP(blk_rq_payload_bytes(req), entries) : 0;
+	if (avg_seg >= sgl_threshold)
+		return nvme_rq_setup_dmabuf_sgl(dev, req, cmnd, entries);
+
+	return nvme_rq_setup_dmabuf_map(dev, req, cmnd);
+}
+
 static blk_status_t nvme_setup_prp_simple(struct nvme_dev *dev,
 		struct request *req, struct nvme_rw_command *cmnd,
 		struct bio_vec *bv)
@@ -861,7 +1009,7 @@ static blk_status_t nvme_map_data(struct nvme_dev *dev, struct request *req,
 
 	if (blk_mq_rq_is_dmabuf(req)) {
 		iod->dma_len = 0;
-		return nvme_rq_setup_dmabuf_map(dev, req, &cmnd->rw);
+		return nvme_rq_setup_dmabuf(dev, req, &cmnd->rw);
 	}
 
 	if (blk_rq_nr_phys_segments(req) == 1) {
