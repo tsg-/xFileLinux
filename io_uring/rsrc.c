@@ -1033,6 +1033,7 @@ static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
 	imu->ubuf = uaddr;
 	imu->len = size;
 	imu->nr_bvecs = nr_pages;
+	imu->flags = 0;
 	imu->folio_shift = PAGE_SHIFT;
 	if (coalesced)
 		imu->folio_shift = data.folio_shift;
@@ -1204,6 +1205,14 @@ static int io_clone_buffers(struct io_ring_ctx *ctx, struct io_ring_ctx *src_ctx
 	nbufs = src_ctx->nr_user_bufs;
 	if (!nbufs)
 		goto out_unlock;
+	for (i = 0; i < nbufs; i++) {
+		struct io_mapped_ubuf *src = src_ctx->user_bufs[i];
+
+		if (src != &dummy_ubuf && (src->flags & IO_REGBUF_F_UNCLONEABLE)) {
+			ret = -EOPNOTSUPP;
+			goto out_unlock;
+		}
+	}
 	ret = io_rsrc_data_alloc(ctx, IORING_RSRC_BUFFER, NULL, nbufs, &data);
 	if (ret)
 		goto out_unlock;

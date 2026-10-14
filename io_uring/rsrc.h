@@ -40,10 +40,15 @@ struct io_rsrc_node {
 	struct io_rsrc_put		item;
 };
 
+enum {
+	IO_REGBUF_F_UNCLONEABLE		= 1 << 1,
+};
+
 struct io_mapped_ubuf {
 	u64		ubuf;
 	unsigned int	len;
 	unsigned int	nr_bvecs;
+	unsigned int	flags;
 	unsigned int    folio_shift;
 	refcount_t	refs;
 	unsigned long	acct_pages;
