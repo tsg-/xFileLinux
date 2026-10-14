@@ -27,7 +27,13 @@ struct io_rsrc_update {
 };
 
 static void io_rsrc_buf_put(struct io_ring_ctx *ctx, struct io_rsrc_put *prsrc);
-static int io_sqe_buffer_register(struct io_ring_ctx *ctx, struct iovec *iov,
+struct io_uring_regbuf_desc {
+	__u64 uaddr;
+	__u64 size;
+};
+
+static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
+				  struct io_uring_regbuf_desc *desc,
 				  struct io_mapped_ubuf **pimu,
 				  struct page **last_hpage);
 
@@ -40,6 +46,15 @@ static const struct io_mapped_ubuf dummy_ubuf = {
 	.ubuf = -1UL,
 	.len = UINT_MAX,
 };
+
+static void io_iov_to_regbuf_desc(const struct iovec *iov,
+				  struct io_uring_regbuf_desc *desc)
+{
+	*desc = (struct io_uring_regbuf_desc) {
+		.uaddr = (u64)(uintptr_t)iov->iov_base,
+		.size = iov->iov_len,
+	};
+}
 
 int __io_account_mem(struct user_struct *user, unsigned long nr_pages)
 {
@@ -86,25 +101,23 @@ static int io_account_mem(struct io_ring_ctx *ctx, unsigned long nr_pages)
 	return 0;
 }
 
-static int io_buffer_validate(struct iovec *iov)
+static int io_buffer_validate(unsigned long uaddr, size_t size)
 {
-	unsigned long tmp, acct_len = iov->iov_len + (PAGE_SIZE - 1);
+	unsigned long tmp, acct_len = size + (PAGE_SIZE - 1);
 
 	/*
 	 * Don't impose further limits on the size and buffer
 	 * constraints here, we'll -EINVAL later when IO is
 	 * submitted if they are wrong.
 	 */
-	if (!iov->iov_base)
-		return iov->iov_len ? -EFAULT : 0;
-	if (!iov->iov_len)
+	if (!size)
 		return -EFAULT;
 
 	/* arbitrary limit, but we need something */
-	if (iov->iov_len > SZ_1G)
+	if (size > SZ_1G)
 		return -EFAULT;
 
-	if (check_add_overflow((unsigned long)iov->iov_base, acct_len, &tmp))
+	if (check_add_overflow(uaddr, acct_len, &tmp))
 		return -EOVERFLOW;
 
 	return 0;
@@ -411,6 +424,7 @@ static int __io_sqe_buffers_update(struct io_ring_ctx *ctx,
 		return -EINVAL;
 
 	for (done = 0; done < nr_args; done++) {
+		struct io_uring_regbuf_desc desc;
 		struct io_mapped_ubuf *imu;
 		u64 tag = 0;
 
@@ -424,16 +438,14 @@ static int __io_sqe_buffers_update(struct io_ring_ctx *ctx,
 			err = -EFAULT;
 			break;
 		}
-		err = io_buffer_validate(iov);
+		io_iov_to_regbuf_desc(iov, &desc);
+		err = io_sqe_buffer_register(ctx, &desc, &imu, &last_hpage);
 		if (err)
 			break;
-		if (!iov->iov_base && tag) {
+		if (tag && imu == &dummy_ubuf) {
 			err = -EINVAL;
 			break;
 		}
-		err = io_sqe_buffer_register(ctx, iov, &imu, &last_hpage);
-		if (err)
-			break;
 
 		i = array_index_nospec(up->offset + done, ctx->nr_user_bufs);
 		if (ctx->user_bufs[i] != &dummy_ubuf) {
@@ -950,25 +962,37 @@ static bool io_try_coalesce_buffer(struct page ***pages, int *nr_pages,
 	return io_do_coalesce_buffer(pages, nr_pages, data, nr_folios);
 }
 
-static int io_sqe_buffer_register(struct io_ring_ctx *ctx, struct iovec *iov,
+static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
+				  struct io_uring_regbuf_desc *desc,
 				  struct io_mapped_ubuf **pimu,
 				  struct page **last_hpage)
 {
+	unsigned long uaddr = (unsigned long)desc->uaddr;
+	size_t size = desc->size;
 	struct io_mapped_ubuf *imu = NULL;
 	struct page **pages = NULL;
 	unsigned long off;
-	size_t size;
 	int ret, nr_pages, i;
 	struct io_imu_folio_data data;
 	bool coalesced;
 
 	*pimu = (struct io_mapped_ubuf *)&dummy_ubuf;
-	if (!iov->iov_base)
+	if (uaddr != desc->uaddr || size != desc->size)
+		return -EOVERFLOW;
+
+	if (!uaddr) {
+		if (size)
+			return -EFAULT;
+		/* remove the buffer without installing a new one */
 		return 0;
+	}
+
+	ret = io_buffer_validate(uaddr, size);
+	if (ret)
+		return ret;
 
 	ret = -ENOMEM;
-	pages = io_pin_pages((unsigned long) iov->iov_base, iov->iov_len,
-				&nr_pages);
+	pages = io_pin_pages(uaddr, size, &nr_pages);
 	if (IS_ERR(pages)) {
 		ret = PTR_ERR(pages);
 		pages = NULL;
@@ -988,16 +1012,15 @@ static int io_sqe_buffer_register(struct io_ring_ctx *ctx, struct iovec *iov,
 		goto done;
 	}
 
-	size = iov->iov_len;
 	/* store original address for later verification */
-	imu->ubuf = (unsigned long) iov->iov_base;
-	imu->len = iov->iov_len;
+	imu->ubuf = uaddr;
+	imu->len = size;
 	imu->nr_bvecs = nr_pages;
 	imu->folio_shift = PAGE_SHIFT;
 	if (coalesced)
 		imu->folio_shift = data.folio_shift;
 	refcount_set(&imu->refs, 1);
-	off = (unsigned long) iov->iov_base & ((1UL << imu->folio_shift) - 1);
+	off = uaddr & ((1UL << imu->folio_shift) - 1);
 	*pimu = imu;
 	ret = 0;
 
@@ -1050,6 +1073,8 @@ int io_sqe_buffers_register(struct io_ring_ctx *ctx, void __user *arg,
 		memset(iov, 0, sizeof(*iov));
 
 	for (i = 0; i < nr_args; i++, ctx->nr_user_bufs++) {
+		struct io_uring_regbuf_desc desc;
+
 		if (arg) {
 			uvec = (struct iovec __user *) arg;
 			iov = iovec_from_user(uvec, 1, 1, &fast_iov, ctx->compat);
@@ -1057,24 +1082,22 @@ int io_sqe_buffers_register(struct io_ring_ctx *ctx, void __user *arg,
 				ret = PTR_ERR(iov);
 				break;
 			}
-			ret = io_buffer_validate(iov);
-			if (ret)
-				break;
 			if (ctx->compat)
 				arg += sizeof(struct compat_iovec);
 			else
 				arg += sizeof(struct iovec);
 		}
 
-		if (!iov->iov_base && *io_get_tag_slot(data, i)) {
-			ret = -EINVAL;
-			break;
-		}
-
-		ret = io_sqe_buffer_register(ctx, iov, &ctx->user_bufs[i],
+		io_iov_to_regbuf_desc(iov, &desc);
+		ret = io_sqe_buffer_register(ctx, &desc, &ctx->user_bufs[i],
 					     &last_hpage);
 		if (ret)
 			break;
+		if (ctx->user_bufs[i] == &dummy_ubuf &&
+		    *io_get_tag_slot(data, i)) {
+			ret = -EINVAL;
+			break;
+		}
 	}
 
 	WARN_ON_ONCE(ctx->buf_data);
