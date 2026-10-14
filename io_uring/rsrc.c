@@ -9,12 +9,14 @@
 #include <linux/hugetlb.h>
 #include <linux/compat.h>
 #include <linux/io_uring.h>
+#include <linux/dma-buf-io.h>
 
 #include <uapi/linux/io_uring.h>
 
 #include "io_uring.h"
 #include "openclose.h"
 #include "rsrc.h"
+#include "dma-buf.h"
 
 struct io_rsrc_update {
 	struct file			*file;
@@ -149,6 +151,8 @@ static void io_buffer_unmap(struct io_ring_ctx *ctx, struct io_mapped_ubuf **slo
 	unsigned int i;
 
 	if (imu != &dummy_ubuf) {
+		if (imu->flags & IO_REGBUF_F_DMABUF)
+			io_release_dmabuf(imu->priv);
 		for (i = 0; i < imu->nr_bvecs; i++)
 			unpin_user_page(imu->bvec[i].bv_page);
 		if (imu->acct_pages)
@@ -907,6 +911,26 @@ static int io_buffer_account_pin(struct io_ring_ctx *ctx, struct page **pages,
 	return ret;
 }
 
+static int io_register_dmabuf_desc(struct io_ring_ctx *ctx,
+				   struct io_uring_regbuf_desc *desc,
+				   struct io_mapped_ubuf **pimu)
+{
+	struct io_mapped_ubuf *imu;
+	int ret;
+
+	imu = kvzalloc(struct_size(imu, bvec, 0), GFP_KERNEL);
+	if (!imu)
+		return -ENOMEM;
+
+	ret = io_register_dmabuf(ctx, desc, imu);
+	if (ret) {
+		kvfree(imu);
+		return ret;
+	}
+	*pimu = imu;
+	return 0;
+}
+
 static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
 				  struct io_uring_regbuf_desc *desc,
 				  struct io_mapped_ubuf **pimu,
@@ -926,6 +950,12 @@ static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
 	if (desc->type >= __IO_REGBUF_TYPE_MAX)
 		return -EINVAL;
 	if (!mem_is_zero(&desc->__resv, sizeof(desc->__resv)) || desc->flags)
+		return -EINVAL;
+
+	if (desc->type == IO_REGBUF_TYPE_DMABUF)
+		return io_register_dmabuf_desc(ctx, desc, pimu);
+
+	if (desc->dmabuf_fd || desc->target_fd)
 		return -EINVAL;
 
 	if (desc->type == IO_REGBUF_TYPE_EMPTY) {
@@ -988,6 +1018,8 @@ static int io_sqe_buffer_register(struct io_ring_ctx *ctx,
 	imu->ubuf = uaddr;
 	imu->ubuf_end = imu->ubuf + size;
 	imu->nr_bvecs = nr_pages;
+	imu->flags = 0;
+	imu->priv = NULL;
 	*pimu = imu;
 	ret = 0;
 
@@ -1070,7 +1102,7 @@ int io_sqe_buffers_register(struct io_ring_ctx *ctx, void __user *arg,
 	return ret;
 }
 
-int __io_import_fixed(int ddir, struct iov_iter *iter,
+int __io_import_fixed(struct io_kiocb *req, int ddir, struct iov_iter *iter,
 			   struct io_mapped_ubuf *imu,
 			   u64 buf_addr, size_t len, unsigned import_flags)
 {
@@ -1090,6 +1122,13 @@ int __io_import_fixed(int ddir, struct iov_iter *iter,
 	 * and advance us to the beginning.
 	 */
 	offset = buf_addr - imu->ubuf;
+
+	if (imu->flags & IO_REGBUF_F_DMABUF) {
+		if (!(import_flags & IO_REGBUF_IMPORT_ALLOW_DMABUF))
+			return -EFAULT;
+		return io_import_dmabuf_map(req, ddir, iter, imu, len, offset);
+	}
+
 	iov_iter_bvec(iter, ddir, imu->bvec, imu->nr_bvecs, offset + len);
 
 	if (offset) {

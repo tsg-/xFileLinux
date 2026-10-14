@@ -19,6 +19,7 @@
 #include "kbuf.h"
 #include "rsrc.h"
 #include "rw.h"
+#include "dma-buf.h"
 
 struct io_rw {
 	/* NOTE: kiocb has the file as the first member, so don't do it here */
@@ -293,6 +294,8 @@ static void io_complete_rw(struct kiocb *kiocb, long res)
 	struct io_rw *rw = container_of(kiocb, struct io_rw, kiocb);
 	struct io_kiocb *req = cmd_to_io_kiocb(rw);
 
+	io_detach_dmabuf_map(req);
+
 	/* ring owner may block in freeze_super() before task_work runs */
 	if (kiocb->ki_flags & IOCB_WRITE)
 		io_req_end_write(req);
@@ -373,7 +376,8 @@ static struct iovec *__io_import_iovec(int ddir, struct io_kiocb *req,
 	ssize_t ret;
 
 	if (opcode == IORING_OP_READ_FIXED || opcode == IORING_OP_WRITE_FIXED) {
-		ret = io_import_fixed(ddir, iter, req->imu, rw->addr, rw->len);
+		ret = __io_import_fixed(req, ddir, iter, req->imu, rw->addr,
+					rw->len, IO_REGBUF_IMPORT_ALLOW_DMABUF);
 		if (ret)
 			return ERR_PTR(ret);
 		return NULL;
@@ -444,6 +448,8 @@ static ssize_t loop_rw_iter(int ddir, struct io_rw *rw, struct iov_iter *iter)
 	if ((kiocb->ki_flags & IOCB_NOWAIT) &&
 	    !(kiocb->ki_filp->f_flags & O_NONBLOCK))
 		return -EAGAIN;
+	if (iov_iter_is_dmabuf_map(iter))
+		return -EFAULT;
 
 	ppos = io_kiocb_ppos(kiocb);
 
@@ -498,7 +504,8 @@ static void io_req_map_rw(struct io_kiocb *req, const struct iovec *iovec,
 	io->free_iovec = iovec;
 	io->bytes_done = 0;
 	/* can only be fixed buffers, no need to do anything */
-	if (iov_iter_is_bvec(iter) || iter_is_ubuf(iter))
+	if (iov_iter_is_bvec(iter) || iter_is_ubuf(iter) ||
+	    iov_iter_is_dmabuf_map(iter))
 		return;
 	if (!iovec) {
 		unsigned iov_off = 0;
@@ -654,6 +661,25 @@ static inline int io_iter_do_read(struct io_rw *rw, struct iov_iter *iter)
 		return -EINVAL;
 }
 
+/*
+ * A dma-buf map is held only while the I/O that uses it is in flight. Attach
+ * it right before each attempt and drop it as soon as the attempt is over,
+ * either here or, for queued I/O, from the completion callback.
+ */
+static int io_rw_do_read(struct io_kiocb *req, struct iov_iter *iter,
+			 unsigned int issue_flags)
+{
+	struct io_rw *rw = io_kiocb_to_cmd(req, struct io_rw);
+	int ret;
+
+	ret = io_attach_dmabuf_map(req, iter, issue_flags);
+	if (likely(!ret))
+		ret = io_iter_do_read(rw, iter);
+	if (ret != -EIOCBQUEUED)
+		io_detach_dmabuf_map(req);
+	return ret;
+}
+
 static bool need_complete_io(struct io_kiocb *req)
 {
 	return req->flags & REQ_F_ISREG ||
@@ -770,7 +796,7 @@ static int __io_read(struct io_kiocb *req, unsigned int issue_flags)
 		return ret;
 	}
 
-	ret = io_iter_do_read(rw, &s->iter);
+	ret = io_rw_do_read(req, &s->iter, issue_flags);
 
 	/*
 	 * Some file systems like to return -EOPNOTSUPP for an IOCB_NOWAIT
@@ -853,7 +879,7 @@ static int __io_read(struct io_kiocb *req, unsigned int issue_flags)
 		 * desired page gets unlocked. We can also get a partial read
 		 * here, and if we do, then just retry at the new offset.
 		 */
-		ret = io_iter_do_read(rw, &s->iter);
+		ret = io_rw_do_read(req, &s->iter, issue_flags);
 		if (ret == -EIOCBQUEUED)
 			return IOU_ISSUE_SKIP_COMPLETE;
 		/* we got some bytes, but not all. retry. */
@@ -954,12 +980,17 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 		return -EAGAIN;
 	kiocb->ki_flags |= IOCB_WRITE;
 
-	if (likely(req->file->f_op->write_iter))
+	ret2 = io_attach_dmabuf_map(req, &s->iter, issue_flags);
+	if (unlikely(ret2))
+		;
+	else if (likely(req->file->f_op->write_iter))
 		ret2 = call_write_iter(req->file, kiocb, &s->iter);
 	else if (req->file->f_op->write)
 		ret2 = loop_rw_iter(WRITE, rw, &s->iter);
 	else
 		ret2 = -EINVAL;
+	if (ret2 != -EIOCBQUEUED)
+		io_detach_dmabuf_map(req);
 
 	if (ret2 == -EIOCBQUEUED) {
 		req->flags |= REQ_F_PARTIAL_IO;
