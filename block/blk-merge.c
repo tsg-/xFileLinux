@@ -10,6 +10,7 @@
 #include <linux/scatterlist.h>
 #include <linux/part_stat.h>
 #include <linux/blk-cgroup.h>
+#include <linux/dma-buf-io.h>
 
 #include <trace/events/block.h>
 
@@ -264,6 +265,24 @@ static unsigned int bio_split_alignment(struct bio *bio,
 	return lim->logical_block_size;
 }
 
+static inline unsigned bio_split_rw_dmabuf(struct bio *bio,
+		const struct queue_limits *lim, unsigned max_bytes)
+{
+	unsigned bytes = min(bio->bi_iter.bi_size, max_bytes);
+	unsigned seg_shift = bio->bi_dmabuf_map->min_seg_shift;
+	unsigned offset = bio->bi_iter.bi_offset & ((1U << seg_shift) - 1);
+	u64 max_segs_bytes;
+
+	/*
+	 * Limit by the number of segments by using the minimal segment size.
+	 * Any I/O consisting of N full segments should be able to cover at
+	 * least N multiplied by the segment size. It's stricter than walking
+	 * the segments and might cause extra splitting.
+	 */
+	max_segs_bytes = (u64)lim->max_segments << seg_shift;
+	return min_t(u64, bytes, max_segs_bytes - offset);
+}
+
 /**
  * bio_split_rw - split a bio in two bios
  * @bio:  [in] bio to be split
@@ -290,6 +309,20 @@ struct bio *bio_split_rw(struct bio *bio, const struct queue_limits *lim,
 	struct bio_vec bv, bvprv, *bvprvp = NULL;
 	struct bvec_iter iter;
 	unsigned nsegs = 0, bytes = 0;
+
+	if (op_is_dmabuf(bio->bi_opf)) {
+		/*
+		 * dma-buf maps don't expose the underlying segmentation, but
+		 * they're guaranteed to not have alignment gaps. Present them
+		 * as a single contiguous range into the dma-buf.
+		 */
+		nsegs = 1;
+		bytes = bio_split_rw_dmabuf(bio, lim, max_bytes);
+		if (bytes != bio->bi_iter.bi_size)
+			goto split;
+		*segs = nsegs;
+		return NULL;
+	}
 
 	bio_for_each_bvec(bv, bio, iter) {
 		/*
@@ -426,6 +459,8 @@ unsigned int blk_recalc_rq_segments(struct request *rq)
 
 	if (!rq->bio)
 		return 0;
+	if (op_is_dmabuf(rq->bio->bi_opf))
+		return 1;
 
 	switch (bio_op(rq->bio)) {
 	case REQ_OP_DISCARD:
