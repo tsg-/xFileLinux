@@ -42,6 +42,11 @@ struct io_rsrc_node {
 
 enum {
 	IO_REGBUF_F_UNCLONEABLE		= 1 << 1,
+	IO_REGBUF_F_DMABUF		= 1 << 3,
+};
+
+enum {
+	IO_REGBUF_IMPORT_ALLOW_DMABUF		= 1 << 1,
 };
 
 struct io_mapped_ubuf {
@@ -52,6 +57,7 @@ struct io_mapped_ubuf {
 	unsigned int    folio_shift;
 	refcount_t	refs;
 	unsigned long	acct_pages;
+	void		*priv;
 	struct bio_vec	bvec[] __counted_by(nr_bvecs);
 };
 
@@ -68,7 +74,7 @@ void io_rsrc_node_destroy(struct io_ring_ctx *ctx, struct io_rsrc_node *ref_node
 struct io_rsrc_node *io_rsrc_node_alloc(struct io_ring_ctx *ctx);
 int io_queue_rsrc_removal(struct io_rsrc_data *data, unsigned idx, void *rsrc);
 
-int __io_import_fixed(int ddir, struct iov_iter *iter,
+int __io_import_fixed(struct io_kiocb *req, int ddir, struct iov_iter *iter,
 			   struct io_mapped_ubuf *imu,
 			   u64 buf_addr, size_t len, unsigned import_flags);
 
@@ -76,7 +82,7 @@ static inline int io_import_fixed(int ddir, struct iov_iter *iter,
 				  struct io_mapped_ubuf *imu,
 				  u64 buf_addr, size_t len)
 {
-	return __io_import_fixed(ddir, iter, imu, buf_addr, len, 0);
+	return __io_import_fixed(NULL, ddir, iter, imu, buf_addr, len, 0);
 }
 
 int io_register_clone_buffers(struct io_ring_ctx *ctx, void __user *arg);

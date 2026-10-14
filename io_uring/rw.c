@@ -22,6 +22,7 @@
 #include "rsrc.h"
 #include "poll.h"
 #include "rw.h"
+#include "dma-buf.h"
 
 struct io_rw {
 	/* NOTE: kiocb has the file as the first member, so don't do it here */
@@ -345,7 +346,8 @@ static int io_prep_rw_fixed(struct io_kiocb *req, const struct io_uring_sqe *sqe
 	io_req_set_rsrc_node(req, ctx, 0);
 
 	io = req->async_data;
-	ret = io_import_fixed(ddir, &io->iter, req->imu, rw->addr, rw->len);
+	ret = __io_import_fixed(req, ddir, &io->iter, req->imu, rw->addr,
+				rw->len, IO_REGBUF_IMPORT_ALLOW_DMABUF);
 	iov_iter_save_state(&io->iter, &io->iter_state);
 	return ret;
 }
@@ -531,6 +533,8 @@ static void io_complete_rw(struct kiocb *kiocb, long res)
 	struct io_rw *rw = container_of(kiocb, struct io_rw, kiocb);
 	struct io_kiocb *req = cmd_to_io_kiocb(rw);
 
+	io_detach_dmabuf_map(req);
+
 	if (!kiocb->dio_complete || !(kiocb->ki_flags & IOCB_DIO_CALLER_COMP)) {
 		if (__io_complete_rw_common(req, res))
 			return;
@@ -644,6 +648,8 @@ static ssize_t loop_rw_iter(int ddir, struct io_rw *rw, struct iov_iter *iter)
 	if ((kiocb->ki_flags & IOCB_NOWAIT) &&
 	    !(kiocb->ki_filp->f_flags & O_NONBLOCK))
 		return -EAGAIN;
+	if (iov_iter_is_dmabuf_map(iter))
+		return -EFAULT;
 
 	ppos = io_kiocb_ppos(kiocb);
 
@@ -844,6 +850,9 @@ static int __io_read(struct io_kiocb *req, unsigned int issue_flags)
 	ret = io_rw_init_file(req, FMODE_READ, READ);
 	if (unlikely(ret))
 		return ret;
+	ret = io_attach_dmabuf_map(req, &io->iter, issue_flags);
+	if (unlikely(ret))
+		return ret;
 	req->cqe.res = iov_iter_count(&io->iter);
 
 	if (force_nonblock) {
@@ -941,6 +950,8 @@ int io_read(struct io_kiocb *req, unsigned int issue_flags)
 	int ret;
 
 	ret = __io_read(req, issue_flags);
+	if (ret != IOU_ISSUE_SKIP_COMPLETE)
+		io_detach_dmabuf_map(req);
 	if (ret >= 0)
 		return kiocb_done(req, ret, issue_flags);
 
@@ -1033,7 +1044,7 @@ static bool io_kiocb_start_write(struct io_kiocb *req, struct kiocb *kiocb)
 	return ret;
 }
 
-int io_write(struct io_kiocb *req, unsigned int issue_flags)
+static int __io_write(struct io_kiocb *req, unsigned int issue_flags)
 {
 	bool force_nonblock = issue_flags & IO_URING_F_NONBLOCK;
 	struct io_rw *rw = io_kiocb_to_cmd(req, struct io_rw);
@@ -1043,6 +1054,9 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 	loff_t *ppos;
 
 	ret = io_rw_init_file(req, FMODE_WRITE, WRITE);
+	if (unlikely(ret))
+		return ret;
+	ret = io_attach_dmabuf_map(req, &io->iter, issue_flags);
 	if (unlikely(ret))
 		return ret;
 	req->cqe.res = iov_iter_count(&io->iter);
@@ -1125,6 +1139,16 @@ ret_eagain:
 			io_req_end_write(req);
 		return -EAGAIN;
 	}
+}
+
+int io_write(struct io_kiocb *req, unsigned int issue_flags)
+{
+	int ret;
+
+	ret = __io_write(req, issue_flags);
+	if (ret != IOU_ISSUE_SKIP_COMPLETE)
+		io_detach_dmabuf_map(req);
+	return ret;
 }
 
 void io_rw_fail(struct io_kiocb *req)
