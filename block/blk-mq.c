@@ -3038,6 +3038,13 @@ void blk_mq_submit_bio(struct bio *bio)
 				return;
 			}
 		}
+		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
+			bdev_has_integrity_csum(bio->bi_bdev))) {
+			bio->bi_status = BLK_STS_NOTSUPP;
+			bio_endio(bio);
+			rq_list_add(&plug->cached_rq, rq);
+			return;
+		}
 		if (!bio_integrity_prep(bio)) {
 			rq_list_add(&plug->cached_rq, rq);
 			return;
@@ -3058,6 +3065,12 @@ void blk_mq_submit_bio(struct bio *bio)
 			bio = __bio_split_to_limits(bio, &q->limits, &nr_segs);
 			if (!bio)
 				goto fail;
+		}
+		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
+			bdev_has_integrity_csum(bio->bi_bdev))) {
+			bio->bi_status = BLK_STS_NOTSUPP;
+			bio_endio(bio);
+			goto fail;
 		}
 		if (!bio_integrity_prep(bio))
 			goto fail;

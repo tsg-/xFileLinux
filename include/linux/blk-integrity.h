@@ -181,4 +181,20 @@ static inline struct bio_vec rq_integrity_vec(struct request *rq)
 	return (struct bio_vec){ };
 }
 #endif /* CONFIG_BLK_DEV_INTEGRITY */
+
+/*
+ * Whether the block layer generates or verifies integrity data for @bdev,
+ * which it cannot do for a dma-buf bio as that walks the data pages.
+ */
+static inline bool bdev_has_integrity_csum(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_INTEGRITY
+	struct blk_integrity *bi = blk_get_integrity(bdev->bd_disk);
+
+	return bi && (bi->profile->generate_fn || bi->profile->verify_fn);
+#else
+	return false;
+#endif
+}
+
 #endif /* _LINUX_BLK_INTEGRITY_H */
