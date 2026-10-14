@@ -82,7 +82,8 @@ struct bvec_iter {
 	unsigned int		bi_idx;		/* current index into bvl_vec */
 
 	unsigned int            bi_bvec_done;	/* number of bytes completed in
-						   current bvec */
+						   current bvec, or the offset
+						   into a dma-buf map */
 } __packed __aligned(4);
 
 struct bvec_iter_all {
