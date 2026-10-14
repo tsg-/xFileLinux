@@ -68,9 +68,16 @@ void io_rsrc_node_destroy(struct io_ring_ctx *ctx, struct io_rsrc_node *ref_node
 struct io_rsrc_node *io_rsrc_node_alloc(struct io_ring_ctx *ctx);
 int io_queue_rsrc_removal(struct io_rsrc_data *data, unsigned idx, void *rsrc);
 
-int io_import_fixed(int ddir, struct iov_iter *iter,
+int __io_import_fixed(int ddir, struct iov_iter *iter,
 			   struct io_mapped_ubuf *imu,
-			   u64 buf_addr, size_t len);
+			   u64 buf_addr, size_t len, unsigned import_flags);
+
+static inline int io_import_fixed(int ddir, struct iov_iter *iter,
+				  struct io_mapped_ubuf *imu,
+				  u64 buf_addr, size_t len)
+{
+	return __io_import_fixed(ddir, iter, imu, buf_addr, len, 0);
+}
 
 int io_register_clone_buffers(struct io_ring_ctx *ctx, void __user *arg);
 void __io_sqe_buffers_unregister(struct io_ring_ctx *ctx);
