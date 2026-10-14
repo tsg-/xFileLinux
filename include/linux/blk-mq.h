@@ -1026,6 +1026,13 @@ static inline struct blk_mq_hw_ctx *queue_hctx(struct request_queue *q, int id)
 	return hctx;
 }
 
+static inline bool blk_mq_rq_is_dmabuf(struct request *rq)
+{
+	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+		return false;
+	return rq->bio && op_is_dmabuf(rq->bio->bi_opf);
+}
+
 #define queue_for_each_hw_ctx(q, hctx, i)				\
 	for ((i) = 0; (i) < (q)->nr_hw_queues &&			\
 	     ({ hctx = queue_hctx((q), i); 1; }); (i)++)
