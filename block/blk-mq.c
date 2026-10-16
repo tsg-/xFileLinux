@@ -3035,7 +3035,7 @@ void blk_mq_submit_bio(struct bio *bio)
 				return;
 		}
 		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
-			bdev_has_integrity_csum(bio->bi_bdev))) {
+			     bdev_has_integrity_csum(bio->bi_bdev))) {
 			bio->bi_status = BLK_STS_NOTSUPP;
 			bio_endio(bio);
 			return;
@@ -3056,7 +3056,7 @@ void blk_mq_submit_bio(struct bio *bio)
 				goto fail;
 		}
 		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
-			bdev_has_integrity_csum(bio->bi_bdev))) {
+			     bdev_has_integrity_csum(bio->bi_bdev))) {
 			bio->bi_status = BLK_STS_NOTSUPP;
 			bio_endio(bio);
 			goto fail;
