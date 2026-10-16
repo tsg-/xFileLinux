@@ -1247,7 +1247,9 @@ static int io_clone_buffers(struct io_ring_ctx *ctx, struct io_ring_ctx *src_ctx
 	for (i = 0; i < nbufs; i++) {
 		struct io_mapped_ubuf *src = src_ctx->user_bufs[i];
 
-		if (src != &dummy_ubuf && (src->flags & IO_REGBUF_F_UNCLONEABLE)) {
+		/* we don't allow IOPOLL rw with dma-buf for now */
+		if (src != &dummy_ubuf && (src->flags & IO_REGBUF_F_DMABUF) &&
+		    (ctx->flags & IORING_SETUP_IOPOLL)) {
 			ret = -EOPNOTSUPP;
 			goto out_unlock;
 		}
