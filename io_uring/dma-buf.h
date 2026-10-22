@@ -55,10 +55,10 @@ static inline int io_attach_dmabuf_map(struct io_kiocb *req,
 	struct dma_buf_io_map *map;
 	struct io_buf_dma *bd;
 
-	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
-		return -EOPNOTSUPP;
 	if (!io_req_has_dmabuf(req))
 		return 0;
+	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+		return -EOPNOTSUPP;
 
 	bd = req->imu->priv;
 	if (req->file != bd->target_file)
