@@ -3011,6 +3011,33 @@ static bool blk_mq_can_use_cached_rq(struct request *rq, struct blk_plug *plug,
  * It will not queue the request if there is an error with the bio, or at the
  * request creation.
  */
+/*
+ * Whether bio_integrity_prep() generates or verifies protection information
+ * for @bio, the v6.6 equivalent of bio_integrity_action() & BI_ACT_CHECK.
+ */
+static bool bio_integrity_needs_check(struct bio *bio)
+{
+#ifdef CONFIG_BLK_DEV_INTEGRITY
+	struct blk_integrity *bi = blk_get_integrity(bio->bi_bdev->bd_disk);
+
+	if (!bi || bio_integrity(bio) || !bio_sectors(bio))
+		return false;
+
+	switch (bio_op(bio)) {
+	case REQ_OP_READ:
+		return bi->profile->verify_fn &&
+			(bi->flags & BLK_INTEGRITY_VERIFY);
+	case REQ_OP_WRITE:
+		return bi->profile->generate_fn &&
+			(bi->flags & BLK_INTEGRITY_GENERATE);
+	default:
+		return false;
+	}
+#else
+	return false;
+#endif
+}
+
 void blk_mq_submit_bio(struct bio *bio)
 {
 	struct request_queue *q = bdev_get_queue(bio->bi_bdev);
@@ -3034,8 +3061,16 @@ void blk_mq_submit_bio(struct bio *bio)
 			if (!bio)
 				return;
 		}
+		/*
+		 * The block layer cannot generate or verify PI for a dma-buf
+		 * bio, as that walks the data pages.  Only fail the bio if it
+		 * needs that, not if the submitter attached its own integrity
+		 * payload or if PI generation or verification is turned off
+		 * for the device.
+		 */
 		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
-			     bdev_has_integrity_csum(bio->bi_bdev))) {
+			     bdev_has_integrity_csum(bio->bi_bdev) &&
+			     bio_integrity_needs_check(bio))) {
 			bio->bi_status = BLK_STS_NOTSUPP;
 			bio_endio(bio);
 			return;
@@ -3055,8 +3090,16 @@ void blk_mq_submit_bio(struct bio *bio)
 			if (!bio)
 				goto fail;
 		}
+		/*
+		 * The block layer cannot generate or verify PI for a dma-buf
+		 * bio, as that walks the data pages.  Only fail the bio if it
+		 * needs that, not if the submitter attached its own integrity
+		 * payload or if PI generation or verification is turned off
+		 * for the device.
+		 */
 		if (unlikely(op_is_dmabuf(bio->bi_opf) &&
-			     bdev_has_integrity_csum(bio->bi_bdev))) {
+			     bdev_has_integrity_csum(bio->bi_bdev) &&
+			     bio_integrity_needs_check(bio))) {
 			bio->bi_status = BLK_STS_NOTSUPP;
 			bio_endio(bio);
 			goto fail;
