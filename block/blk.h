@@ -371,6 +371,8 @@ struct bio *bio_split_zone_append(struct bio *bio,
 static inline bool bio_may_need_split(struct bio *bio,
 		const struct queue_limits *lim)
 {
+	if (op_is_dmabuf(bio->bi_opf))
+		return true;
 	if (lim->chunk_sectors)
 		return true;
 	if (bio->bi_vcnt != 1)
