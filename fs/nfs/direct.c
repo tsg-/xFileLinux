@@ -398,7 +398,7 @@ static void nfs_direct_complete(struct nfs_direct_req *dreq)
 	if (dreq->iocb) {
 		long res = (long) dreq->error;
 
-		if (dreq->dmabuf && !dreq->count && res == -ECANCELED) {
+		if (dreq->dmabuf && !dreq->count) {
 			/*
 			 * A cancelled request that moved nothing can be retried.
 			 * Report it from nfsiod: when every RPC was cancelled
@@ -406,9 +406,15 @@ static void nfs_direct_complete(struct nfs_direct_req *dreq)
 			 * submitter, and io_uring does not reissue an -EAGAIN
 			 * completed from one of its workers.
 			 */
-			INIT_WORK(&dreq->complete_work, nfs_direct_complete_retry);
-			queue_work(nfsiod_workqueue, &dreq->complete_work);
-			return;
+			if (res == -ECANCELED) {
+				INIT_WORK(&dreq->complete_work,
+					  nfs_direct_complete_retry);
+				queue_work(nfsiod_workqueue, &dreq->complete_work);
+				return;
+			}
+			/* io_uring reissues on -EOPNOTSUPP: a refusal is final */
+			if (res == -EOPNOTSUPP)
+				res = -EIO;
 		}
 		if (dreq->count != 0) {
 			res = (long) dreq->count;
