@@ -57,6 +57,8 @@ static void rpcrdma_dmabuf_invalidate(struct dma_buf_attachment *attach)
 	dma_buf_io_invalidate_mappings(base);
 	if (ctx->owner.cancel)
 		cancel_delayed_work_sync(&ctx->cancel_work);
+	if (ctx->owner.resume)
+		ctx->owner.resume(ctx->owner.data);
 }
 
 static const struct dma_buf_attach_ops rpcrdma_dmabuf_importer_ops = {
