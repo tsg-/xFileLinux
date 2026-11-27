@@ -33,6 +33,7 @@
 #include <linux/swap_ops.h>
 #include <linux/uaccess.h>
 #include <linux/filelock.h>
+#include <linux/dma-buf-io.h>
 
 #include "delegation.h"
 #include "internal.h"
@@ -165,6 +166,10 @@ nfs_file_read(struct kiocb *iocb, struct iov_iter *to)
 	ssize_t result;
 
 	trace_nfs_file_read(iocb, to);
+
+	/* a device mapping can only be moved by a direct I/O request */
+	if (iov_iter_is_dmabuf_map(to) && !(iocb->ki_flags & IOCB_DIRECT))
+		return -EOPNOTSUPP;
 
 	if (iocb->ki_flags & IOCB_DIRECT)
 		return nfs_file_direct_read(iocb, to, false);
@@ -745,6 +750,10 @@ ssize_t nfs_file_write(struct kiocb *iocb, struct iov_iter *from)
 
 	trace_nfs_file_write(iocb, from);
 
+	/* a device mapping can only be moved by a direct I/O request */
+	if (iov_iter_is_dmabuf_map(from) && !(iocb->ki_flags & IOCB_DIRECT))
+		return -EOPNOTSUPP;
+
 	/*
 	 * FMODE_NOWAIT is not set for writable files
 	 */
@@ -995,6 +1004,114 @@ int nfs_flock(struct file *filp, int cmd, struct file_lock *fl)
 }
 EXPORT_SYMBOL_GPL(nfs_flock);
 
+/* Upper-layer state of a dma-buf I/O context on an NFS file */
+struct nfs_dmabuf_owner {
+	struct nfs_server	*server;
+	struct super_block	*sb;
+	struct dma_buf_io_ctx	*ctx;
+};
+
+static void nfs_dmabuf_cancel(void *data, int error)
+{
+	struct nfs_dmabuf_owner *owner = data;
+
+	nfs_direct_cancel_dmabuf(owner->server, owner->ctx, error);
+}
+
+static void nfs_dmabuf_release(void *data)
+{
+	struct nfs_dmabuf_owner *owner = data;
+
+	nfs_sb_deactive(owner->sb);
+	kfree(owner);
+}
+
+/**
+ * nfs_file_dma_buf_io_tag - dma-buf I/O tag of an NFS file
+ * @file: file being queried
+ *
+ * A context is bound to the RPC client of one server, which also supplies
+ * its cancel hook, so only files on the same nfs_server can share one. The
+ * context pins the superblock, so the server outlives every context that
+ * carries its address and the value cannot be reissued while it is in use.
+ *
+ * Returns 0 for anything but a regular file over NFSv3 or later, which has
+ * no dma-buf I/O.
+ */
+u64 nfs_file_dma_buf_io_tag(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct nfs_server *server = NFS_SERVER(inode);
+
+	if (!S_ISREG(inode->i_mode) ||
+	    server->nfs_client->rpc_ops->version < 3)
+		return 0;
+	return (u64)(unsigned long)server;
+}
+EXPORT_SYMBOL_GPL(nfs_file_dma_buf_io_tag);
+
+/**
+ * nfs_file_init_dma_buf_io_ctx - set up dma-buf direct I/O on an NFS file
+ * @file: file opened with O_DIRECT
+ * @ctx: context being created by dma_buf_io_ctx_create()
+ *
+ * The dma-buf is attached to the RDMA device of the server's transport, so
+ * READ and WRITE payloads move between the server and the dma-buf by RDMA.
+ * The context pins the superblock, because io_uring drops its reference to
+ * @file before it releases the context.
+ *
+ * Returns -EOPNOTSUPP for anything but a regular file over NFSv3 or later on
+ * a single RDMA transport with an auth flavor that leaves data untouched, or
+ * the error from attaching the dma-buf.
+ */
+int nfs_file_init_dma_buf_io_ctx(struct file *file, struct dma_buf_io_ctx *ctx)
+{
+	struct inode *inode = file_inode(file);
+	struct nfs_server *server = NFS_SERVER(inode);
+	struct rpc_dma_buf_owner hooks = {
+		.cancel		= nfs_dmabuf_cancel,
+		.release	= nfs_dmabuf_release,
+	};
+	struct nfs_dmabuf_owner *owner;
+	int ret;
+
+	if (!nfs_file_dma_buf_io_tag(file))
+		return -EOPNOTSUPP;
+
+	owner = kzalloc_obj(*owner);
+	if (!owner)
+		return -ENOMEM;
+	if (!nfs_sb_active(inode->i_sb)) {
+		kfree(owner);
+		return -ENODEV;
+	}
+	owner->server = server;
+	owner->sb = inode->i_sb;
+	owner->ctx = ctx;
+	hooks.data = owner;
+	ctx->importer_tag = nfs_file_dma_buf_io_tag(file);
+
+	ret = rpc_clnt_init_dma_buf_io_ctx(server->client, ctx, &hooks);
+	if (ret == -ENOTCONN) {
+		/* an idle transport has disconnected: reconnect it once */
+		struct rpc_task *task;
+
+		task = rpc_call_null(server->client, NULL,
+				     RPC_TASK_SOFT | RPC_TASK_SOFTCONN);
+		if (!IS_ERR(task)) {
+			rpc_put_task(task);
+			ret = rpc_clnt_init_dma_buf_io_ctx(server->client, ctx,
+							   &hooks);
+		}
+	}
+	if (ret) {
+		nfs_sb_deactive(owner->sb);
+		kfree(owner);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nfs_file_init_dma_buf_io_ctx);
+
 const struct file_operations nfs_file_operations = {
 	.llseek		= nfs_file_llseek,
 	.read_iter	= nfs_file_read,
@@ -1007,6 +1124,8 @@ const struct file_operations nfs_file_operations = {
 	.lock		= nfs_lock,
 	.flock		= nfs_flock,
 	.splice_read	= nfs_file_splice_read,
+	.init_dma_buf_io_ctx = nfs_file_init_dma_buf_io_ctx,
+	.dma_buf_io_tag	= nfs_file_dma_buf_io_tag,
 	.splice_write	= iter_file_splice_write,
 	.check_flags	= nfs_check_flags,
 	.fop_flags	= FOP_DONTCACHE,
