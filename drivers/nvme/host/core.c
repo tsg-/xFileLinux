@@ -463,12 +463,15 @@ static inline void __nvme_end_req(struct request *req)
 		nvme_mpath_end_request(req);
 }
 
-void nvme_end_req(struct request *req)
+void nvme_end_req_status(struct request *req, blk_status_t status)
 {
-	blk_status_t status = nvme_error_status(nvme_req(req)->status);
-
 	__nvme_end_req(req);
 	blk_mq_end_request(req, status);
+}
+
+void nvme_end_req(struct request *req)
+{
+	nvme_end_req_status(req, nvme_error_status(nvme_req(req)->status));
 }
 
 static void __nvme_complete_rq(struct request *req)
