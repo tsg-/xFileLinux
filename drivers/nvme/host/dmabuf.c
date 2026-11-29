@@ -93,6 +93,7 @@ static void nvme_dma_buf_io_release(struct dma_buf_io_ctx *base_ctx)
 {
 	struct nvme_dma_buf_io_ctx *ctx = base_ctx->dev_priv;
 	struct nvme_dma_buf_list *buf_list = ctx->buf_list;
+	struct module *owner = ctx->ctrl->ops->module;
 
 	mutex_lock(&buf_list->lock);
 	if (!list_empty(&ctx->list)) {
@@ -103,6 +104,8 @@ static void nvme_dma_buf_io_release(struct dma_buf_io_ctx *base_ctx)
 
 	nvme_put_ctrl(ctx->ctrl);
 	kfree(ctx);
+	/* after the put, which may call into the module's ->free_ctrl() */
+	module_put(owner);
 }
 
 void __nvme_remove_dmabufs(struct nvme_dma_buf_list *list)
@@ -187,6 +190,15 @@ int __nvme_init_dma_buf_io_ctx_locked(struct nvme_ctrl *ctrl,
 		goto err_detach;
 	}
 
+	/*
+	 * The context keeps a controller reference until io_uring releases
+	 * it, and dropping the last one calls into the transport module.
+	 */
+	if (!try_module_get(ctrl->ops->module)) {
+		kfree(nvme_ctx);
+		ret = -ENODEV;
+		goto err_detach;
+	}
 	nvme_get_ctrl(ctrl);
 	list_add(&nvme_ctx->list, &buf_list->ctxs);
 	nvme_ctx->attach = attach;
