@@ -144,11 +144,12 @@ bool __nvme_dmabufs_use_owner(struct nvme_dma_buf_list *list, void *owner)
 }
 EXPORT_SYMBOL_GPL(__nvme_dmabufs_use_owner);
 
-static const struct dma_buf_io_ops nvme_dma_buf_io_ops = {
+const struct dma_buf_io_ops nvme_dma_buf_io_ops = {
 	.map		= nvme_dma_buf_io_map,
 	.unmap		= nvme_dma_buf_io_unmap,
 	.release	= nvme_dma_buf_io_release,
 };
+EXPORT_SYMBOL_GPL(nvme_dma_buf_io_ops);
 
 /**
  * __nvme_init_dma_buf_io_ctx_locked - initialise a dma-buf I/O context
