@@ -8,6 +8,7 @@
 #include <linux/vmalloc.h>
 #include <trace/events/block.h>
 #include "nvme.h"
+#include "dmabuf.h"
 
 bool multipath = true;
 static bool multipath_always_on;
@@ -162,6 +163,13 @@ void nvme_failover_req(struct request *req)
 	if (nvme_is_ana_error(status) && ns->ctrl->ana_log_buf) {
 		set_bit(NVME_NS_ANA_PENDING, &ns->flags);
 		queue_work(nvme_wq, &ns->ctrl->ana_work);
+	}
+
+	/* A dma-buf map is only valid for this controller, don't move it. */
+	if (blk_mq_rq_is_dmabuf(req)) {
+		req->rq_flags |= RQF_QUIET;
+		nvme_end_req_status(req, BLK_STS_TRANSPORT);
+		return;
 	}
 
 	spin_lock_irqsave(&ns->head->requeue_lock, flags);
@@ -563,6 +571,32 @@ static bool nvme_available_path(struct nvme_ns_head *head)
 	return nvme_mpath_queue_if_no_path(head);
 }
 
+/*
+ * A dma-buf bio may only be issued on the controller its map was created
+ * for. Return that controller's path if it is usable, and never another one.
+ */
+static struct nvme_ns *nvme_dmabuf_path(struct nvme_ns_head *head,
+					struct bio *bio)
+	__must_hold_shared(&head->srcu)
+{
+	struct nvme_dma_buf_io_ctx *nctx = nvme_bio_dmabuf_ctx(bio);
+	struct nvme_ns *ns;
+
+	if (!nctx)
+		return NULL;
+
+	list_for_each_entry_srcu(ns, &head->list, siblings,
+				 srcu_read_lock_held(&head->srcu)) {
+		if (ns->ctrl != nctx->ctrl)
+			continue;
+		if (nvme_path_is_disabled(ns) ||
+		    !nvme_state_is_live(ns->ana_state))
+			return NULL;
+		return ns;
+	}
+	return NULL;
+}
+
 static void nvme_ns_head_submit_bio(struct bio *bio)
 {
 	struct nvme_ns_head *head = bio->bi_bdev->bd_disk->private_data;
@@ -580,7 +614,10 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		return;
 
 	srcu_idx = srcu_read_lock(&head->srcu);
-	ns = nvme_find_path(head);
+	if (unlikely(op_is_dmabuf(bio->bi_opf)))
+		ns = nvme_dmabuf_path(head, bio);
+	else
+		ns = nvme_find_path(head);
 	if (likely(ns)) {
 		bio_set_dev(bio, ns->disk->part0);
 		/*
@@ -593,6 +630,10 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		trace_block_bio_remap(bio, disk_devt(ns->head->disk),
 				      bio->bi_iter.bi_sector);
 		submit_bio_noacct(bio);
+	} else if (op_is_dmabuf(bio->bi_opf)) {
+		dev_warn_ratelimited(dev, "dma-buf path unusable - failing I/O\n");
+
+		bio_endio_status(bio, BLK_STS_TRANSPORT);
 	} else if (nvme_available_path(head)) {
 		dev_warn_ratelimited(dev, "no usable path - requeuing I/O\n");
 
@@ -656,6 +697,98 @@ static int nvme_ns_head_report_zones(struct gendisk *disk, sector_t sector,
 #define nvme_ns_head_report_zones	NULL
 #endif /* CONFIG_BLK_DEV_ZONED */
 
+/*
+ * A registration stays bound to the path it picks. Unlike I/O path selection,
+ * refuse a deleting controller, and check the ANA state even of the policy's
+ * pick: round-robin can return a cached current path without looking at it.
+ */
+static bool nvme_dmabuf_init_path_usable(struct nvme_ns *ns)
+{
+	return nvme_ctrl_state(ns->ctrl) == NVME_CTRL_LIVE &&
+	       !nvme_path_is_disabled(ns) &&
+	       nvme_state_is_live(ns->ana_state);
+}
+
+/*
+ * Pick the path a dma-buf registration is bound to: the one the I/O policy
+ * selects if it is usable and its transport supports dma-buf I/O, else the
+ * first such path in head->list that is ANA optimized, else the first
+ * non-optimized one.
+ */
+static struct nvme_ns *nvme_dmabuf_init_path(struct nvme_ns_head *head)
+	__must_hold_shared(&head->srcu)
+{
+	struct nvme_ns *ns = nvme_find_path(head), *fallback = NULL;
+	bool usable = false;
+
+	if (ns && nvme_dmabuf_init_path_usable(ns) &&
+	    ns->ctrl->ops->init_dma_buf_io_ctx)
+		return ns;
+
+	list_for_each_entry_srcu(ns, &head->list, siblings,
+				 srcu_read_lock_held(&head->srcu)) {
+		if (!nvme_dmabuf_init_path_usable(ns))
+			continue;
+		usable = true;
+		if (!ns->ctrl->ops->init_dma_buf_io_ctx)
+			continue;
+		if (ns->ana_state == NVME_ANA_OPTIMIZED)
+			return ns;
+		if (!fallback)
+			fallback = ns;
+	}
+	if (fallback)
+		return fallback;
+	return ERR_PTR(usable ? -EOPNOTSUPP : -ENODEV);
+}
+
+static int nvme_ns_head_init_dma_buf_io_ctx(struct block_device *bdev,
+					    struct dma_buf_io_ctx *ctx)
+{
+	struct nvme_ns_head *head = bdev->bd_disk->private_data;
+	bool retried = false;
+	struct nvme_ctrl *ctrl;
+	struct module *owner;
+	struct nvme_ns *ns;
+	int srcu_idx, ret;
+
+retry:
+	srcu_idx = srcu_read_lock(&head->srcu);
+	ns = nvme_dmabuf_init_path(head);
+	if (IS_ERR(ns)) {
+		srcu_read_unlock(&head->srcu, srcu_idx);
+		return PTR_ERR(ns);
+	}
+	ctrl = ns->ctrl;
+	owner = ctrl->ops->module;
+	if (!try_module_get(owner)) {
+		srcu_read_unlock(&head->srcu, srcu_idx);
+		return -ENODEV;
+	}
+	nvme_get_ctrl(ctrl);
+	srcu_read_unlock(&head->srcu, srcu_idx);
+
+	/*
+	 * The transport records ctrl in the context, which binds every dma-buf
+	 * I/O of the registration to this path, see nvme_dmabuf_path().
+	 */
+	ret = ctrl->ops->init_dma_buf_io_ctx(ctrl, ctx);
+	nvme_put_ctrl(ctrl);
+	module_put(owner);
+
+	/*
+	 * The transports return -ENODEV once the controller's context list is
+	 * dead. A reset or deletion marks it dead only after the controller has
+	 * left the live state, so if that raced with the pick, picking again
+	 * skips this controller.
+	 */
+	if (ret == -ENODEV && !retried) {
+		retried = true;
+		goto retry;
+	}
+	return ret;
+}
+
 const struct block_device_operations nvme_ns_head_ops = {
 	.owner		= THIS_MODULE,
 	.submit_bio	= nvme_ns_head_submit_bio,
@@ -667,6 +800,7 @@ const struct block_device_operations nvme_ns_head_ops = {
 	.get_unique_id	= nvme_ns_head_get_unique_id,
 	.report_zones	= nvme_ns_head_report_zones,
 	.pr_ops		= &nvme_pr_ops,
+	.init_dma_buf_io_ctx = nvme_ns_head_init_dma_buf_io_ctx,
 };
 
 static const struct file_operations nvme_ns_head_chr_fops = {
