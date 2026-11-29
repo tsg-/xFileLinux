@@ -88,6 +88,7 @@ struct rpcrdma_ep {
 	int			re_connect_status;
 	atomic_t		re_receiving;
 	atomic_t		re_force_disconnect;
+	atomic_t		re_established;
 	struct ib_qp_init_attr	re_attr;
 	wait_queue_head_t       re_connect_wait;
 	struct rpc_xprt		*re_xprt;

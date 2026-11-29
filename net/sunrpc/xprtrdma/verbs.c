@@ -259,6 +259,7 @@ rpcrdma_cm_event_handler(struct rdma_cm_id *id, struct rdma_cm_event *event)
 		}
 		return 0;
 	case RDMA_CM_EVENT_ESTABLISHED:
+		atomic_set(&ep->re_established, 1);
 		rpcrdma_ep_get(ep);
 		ep->re_connect_status = 1;
 		rpcrdma_update_cm_private(ep, &event->param.conn);
@@ -281,6 +282,9 @@ wake_connect_worker:
 	case RDMA_CM_EVENT_DISCONNECTED:
 		ep->re_connect_status = -ECONNABORTED;
 		rpcrdma_force_disconnect(ep);
+		/* rdma_disconnect() also reports one that was never established */
+		if (!atomic_xchg(&ep->re_established, 0))
+			return 0;
 		return rpcrdma_ep_put(ep);
 	default:
 		break;
