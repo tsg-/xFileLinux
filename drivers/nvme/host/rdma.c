@@ -1589,7 +1589,6 @@ static int nvme_rdma_dma_map_dmabuf_req(struct nvme_rdma_queue *queue,
 {
 	struct nvme_rdma_request *req = blk_mq_rq_to_pdu(rq);
 	struct nvme_dmabuf_map *map = nvme_req_to_map(rq);
-	struct nvme_dma_buf_io_ctx *nvme_ctx = map->base.ctx->dev_priv;
 	size_t offset = rq->bio->bi_iter.bi_offset;
 	size_t remaining = blk_rq_payload_bytes(rq);
 	unsigned int first = offset / NVME_CTRL_PAGE_SIZE;
@@ -1603,9 +1602,6 @@ static int nvme_rdma_dma_map_dmabuf_req(struct nvme_rdma_queue *queue,
 
 	BUILD_BUG_ON(NVME_CTRL_PAGE_SIZE != SZ_4K);
 
-	/* A reconnect may have moved the controller to another RDMA device. */
-	if (unlikely(nvme_ctx->owner != queue->device->dev))
-		return -ENODEV;
 	if (WARN_ON_ONCE(!remaining || last >= map->nr_entries))
 		return -EINVAL;
 
@@ -2144,6 +2140,14 @@ static enum blk_eh_timer_return nvme_rdma_timeout(struct request *rq)
 	return BLK_EH_RESET_TIMER;
 }
 
+static bool nvme_rdma_dmabuf_rq_ok(struct nvme_rdma_queue *queue,
+				   struct request *rq)
+{
+	/* A reconnect may have moved the controller to another RDMA device. */
+	return nvme_dmabuf_rq_owned(rq) &&
+	       nvme_bio_dmabuf_ctx(rq->bio)->owner == queue->device->dev;
+}
+
 static blk_status_t nvme_rdma_queue_rq(struct blk_mq_hw_ctx *hctx,
 		const struct blk_mq_queue_data *bd)
 {
@@ -2162,6 +2166,10 @@ static blk_status_t nvme_rdma_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (!nvme_check_ready(&queue->ctrl->ctrl, rq, queue_ready))
 		return nvme_fail_nonready_command(&queue->ctrl->ctrl, rq);
+
+	if (unlikely(blk_mq_rq_is_dmabuf(rq) &&
+		     !nvme_rdma_dmabuf_rq_ok(queue, rq)))
+		return nvme_dmabuf_rq_refuse(rq);
 
 	dev = queue->device->dev;
 

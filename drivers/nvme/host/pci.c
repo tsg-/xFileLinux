@@ -1633,6 +1633,9 @@ static blk_status_t nvme_prep_rq(struct request *req)
 	iod->meta_total_len = 0;
 	iod->nr_dma_vecs = 0;
 
+	if (unlikely(blk_mq_rq_is_dmabuf(req) && !nvme_dmabuf_rq_owned(req)))
+		return nvme_dmabuf_rq_refuse(req);
+
 	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;

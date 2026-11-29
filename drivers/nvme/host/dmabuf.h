@@ -47,6 +47,41 @@ static inline struct nvme_dmabuf_map *nvme_req_to_map(struct request *req)
 }
 
 extern const struct dma_buf_attach_ops nvme_dmabuf_importer_ops;
+extern const struct dma_buf_io_ops nvme_dma_buf_io_ops;
+
+/*
+ * Return the nvme context of a REQ_DMABUF bio, or NULL if its map was not
+ * created by an nvme transport.
+ */
+static inline struct nvme_dma_buf_io_ctx *nvme_bio_dmabuf_ctx(struct bio *bio)
+{
+	struct dma_buf_io_ctx *ctx;
+
+	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+		return NULL;
+	ctx = bio->bi_dmabuf_map->ctx;
+	if (ctx->dev_ops != &nvme_dma_buf_io_ops)
+		return NULL;
+	return ctx->dev_priv;
+}
+
+/*
+ * A map holds DMA addresses for the device of the controller it was created
+ * for, so a dma-buf request may only be issued on that controller.
+ */
+static inline bool nvme_dmabuf_rq_owned(struct request *req)
+{
+	struct nvme_dma_buf_io_ctx *nctx = nvme_bio_dmabuf_ctx(req->bio);
+
+	return nctx && nctx->ctrl == nvme_req(req)->ctrl;
+}
+
+static inline blk_status_t nvme_dmabuf_rq_refuse(struct request *req)
+{
+	if (req->cmd_flags & REQ_NVME_MPATH)
+		return BLK_STS_TRANSPORT;
+	return BLK_STS_IOERR;
+}
 
 void __nvme_remove_dmabufs(struct nvme_dma_buf_list *list);
 bool __nvme_dmabufs_use_owner(struct nvme_dma_buf_list *list, void *owner);
