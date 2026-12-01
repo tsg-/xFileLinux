@@ -647,7 +647,7 @@ static int raid0_init_dma_buf_io_ctx(struct mddev *mddev,
 	int i;
 
 	/* a chunk boundary is a dma-buf offset, which has to stay 4k aligned */
-	if (!conf || mddev->chunk_sectors & (PAGE_SECTORS - 1))
+	if (!conf || mddev->chunk_sectors & ((SZ_4K >> SECTOR_SHIFT) - 1))
 		return -EOPNOTSUPP;
 
 	/* zone 0 spans every member, whatever the layout */
