@@ -474,7 +474,25 @@ out:
 static loff_t iomap_dio_hole_iter(const struct iomap_iter *iter,
 		struct iomap_dio *dio)
 {
-	loff_t length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
+	loff_t length;
+
+	if (iov_iter_is_dmabuf_map(dio->submit.iter)) {
+		length = iomap_length(iter);
+
+		/* zero-filling walks the data pages */
+		if (iter->pos < dio->i_size)
+			return -EOPNOTSUPP;
+		/*
+		 * Past EOF there is nothing to zero.
+		 * The read is truncated to i_size before it is reported, so
+		 * step over the hole.
+		 */
+		iov_iter_advance(dio->submit.iter, length);
+		dio->size += length;
+		return length;
+	}
+
+	length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
 
 	dio->size += length;
 	if (!length)
@@ -491,6 +509,10 @@ static loff_t iomap_dio_inline_iter(const struct iomap_iter *iomi,
 	loff_t length = iomap_length(iomi);
 	loff_t pos = iomi->pos;
 	size_t copied;
+
+	/* inline data is copied from the CPU */
+	if (iov_iter_is_dmabuf_map(iter))
+		return -EOPNOTSUPP;
 
 	if (WARN_ON_ONCE(!iomap_inline_data_valid(iomap)))
 		return -EIO;
