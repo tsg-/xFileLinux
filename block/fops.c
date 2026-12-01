@@ -965,6 +965,11 @@ static int blkdev_init_dma_buf_io_ctx(struct file *file,
 	return bdev_init_dma_buf_io_ctx(file_bdev(file), ctx);
 }
 
+static u64 blkdev_dma_buf_io_tag(struct file *file)
+{
+	return bdev_dma_buf_io_tag(file_bdev(file));
+}
+
 const struct file_operations def_blk_fops = {
 	.open		= blkdev_open,
 	.release	= blkdev_release,
@@ -984,6 +989,7 @@ const struct file_operations def_blk_fops = {
 	.uring_cmd	= blkdev_uring_cmd,
 	.fop_flags	= FOP_BUFFER_RASYNC,
 	.init_dma_buf_io_ctx = blkdev_init_dma_buf_io_ctx,
+	.dma_buf_io_tag	= blkdev_dma_buf_io_tag,
 };
 
 static __init int blkdev_init(void)
