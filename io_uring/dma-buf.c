@@ -4,8 +4,8 @@ static inline void io_release_dmabuf(void *priv)
 {
 	struct io_buf_dma *bd = priv;
 
-	fput(bd->target_file);
 	dma_buf_io_ctx_release(bd->ctx);
+	fput(bd->target_file);
 	kfree(bd);
 }
 
