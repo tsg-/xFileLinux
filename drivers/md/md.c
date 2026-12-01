@@ -466,8 +466,12 @@ static void md_submit_bio(struct bio *bio)
 		return;
 	}
 
-	/* bio could be mergeable after passing to underlayer */
-	bio->bi_opf &= ~REQ_NOMERGE;
+	/*
+	 * bio could be mergeable after passing to underlayer, except a dma-buf
+	 * one: the request is mapped from its first bio alone.
+	 */
+	if (!op_is_dmabuf(bio->bi_opf))
+		bio->bi_opf &= ~REQ_NOMERGE;
 
 	md_handle_request(mddev, bio);
 }
