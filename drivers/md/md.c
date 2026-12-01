@@ -800,6 +800,7 @@ int mddev_init(struct mddev *mddev)
 	timer_setup(&mddev->safemode_timer, md_safemode_timeout, 0);
 	atomic_set(&mddev->active, 1);
 	atomic_set(&mddev->openers, 0);
+	atomic_set(&mddev->dmabuf_ctxs, 0);
 	atomic_set(&mddev->sync_seq, 0);
 	spin_lock_init(&mddev->lock);
 	init_waitqueue_head(&mddev->sb_wait);
@@ -4103,7 +4104,8 @@ level_store(struct mddev *mddev, const char *buf, size_t len)
 	rv = -EBUSY;
 	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
 	    mddev->reshape_position != MaxSector ||
-	    mddev->sysfs_active)
+	    mddev->sysfs_active ||
+	    atomic_read(&mddev->dmabuf_ctxs))
 		goto out_unlock;
 
 	rv = -EINVAL;
@@ -8694,6 +8696,9 @@ const struct block_device_operations md_fops =
 	.check_events	= md_check_events,
 	.set_read_only	= md_set_read_only,
 	.free_disk	= md_free_disk,
+#ifdef CONFIG_DMA_SHARED_BUFFER
+	.init_dma_buf_io_ctx = md_init_dma_buf_io_ctx,
+#endif
 };
 
 static int md_thread(void *arg)

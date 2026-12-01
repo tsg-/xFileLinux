@@ -525,6 +525,7 @@ struct mddev {
 	struct mutex			reconfig_mutex;
 	atomic_t			active;		/* general refcount */
 	atomic_t			openers;	/* number of active opens */
+	atomic_t			dmabuf_ctxs;	/* live dma-buf I/O contexts */
 
 	int				changed;	/* True if we might need to
 							 * reread partition info */
@@ -801,7 +802,33 @@ struct md_personality
 				  unsigned long *sectors, bool previous);
 	sector_t (*bitmap_sync_size)(struct mddev *mddev, bool previous);
 	sector_t (*bitmap_array_sectors)(struct mddev *mddev, bool previous);
+	/*
+	 * Fill in @ctx for dma-buf I/O to the array, or fail with -EOPNOTSUPP
+	 * if the personality cannot remap such I/O.
+	 */
+	int (*init_dma_buf_io_ctx)(struct mddev *mddev,
+				   struct dma_buf_io_ctx *ctx);
 };
+
+#ifdef CONFIG_DMA_SHARED_BUFFER
+int md_init_dma_buf_io_ctx(struct block_device *bdev,
+			   struct dma_buf_io_ctx *ctx);
+int md_dmabuf_ctx_init(struct mddev *mddev, struct dma_buf_io_ctx *ctx,
+		       struct md_rdev **rdevs, int nr);
+bool md_dmabuf_remap(struct bio *bio, struct block_device *bdev);
+#else
+static inline int md_dmabuf_ctx_init(struct mddev *mddev,
+				     struct dma_buf_io_ctx *ctx,
+				     struct md_rdev **rdevs, int nr)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline bool md_dmabuf_remap(struct bio *bio, struct block_device *bdev)
+{
+	return false;
+}
+#endif
 
 struct md_sysfs_entry {
 	struct attribute attr;
