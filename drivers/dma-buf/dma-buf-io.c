@@ -44,6 +44,33 @@ static void dma_buf_io_kill_map(struct dma_buf_io_ctx *ctx)
 }
 
 /**
+ * dma_buf_io_init_map_shift - Initialise the map with a known segment shift.
+ * @ctx:	[in]	dma-buf I/O context the map is created for
+ * @map:	[in]	dma-buf I/O map
+ * @seg_shift:	[in]	shift for the minimum segment size of the mapping
+ *
+ * Importer's helper that initialises @map for a context that has no
+ * scatter-gather table of its own, such as a stacking driver's. The importer
+ * should call it once for each map on creation.
+ *
+ * Return: 0 on success, or a negative errno code otherwise.
+ */
+int dma_buf_io_init_map_shift(struct dma_buf_io_ctx *ctx,
+			      struct dma_buf_io_map *map, unsigned int seg_shift)
+{
+	int ret;
+
+	ret = percpu_ref_init(&map->refs, dma_buf_io_map_refs_cb, 0, GFP_KERNEL);
+	if (ret)
+		return ret;
+	init_completion(&map->drained);
+	map->min_seg_shift = seg_shift;
+	map->ctx = ctx;
+	return 0;
+}
+EXPORT_SYMBOL_NS_GPL(dma_buf_io_init_map_shift, "DMA_BUF");
+
+/**
  * dma_buf_io_init_map - Initialise the map.
  * @ctx:	[in]	dma-buf I/O context the map is created for
  * @map:	[in]	dma-buf I/O map
@@ -61,22 +88,25 @@ int dma_buf_io_init_map(struct dma_buf_io_ctx *ctx, struct dma_buf_io_map *map,
 	unsigned seg_shift = ~0U;
 	struct scatterlist *sg;
 	unsigned long tmp;
-	int ret;
 
 	for_each_sgtable_dma_sg(sgt, sg, tmp)
 		seg_shift = min(seg_shift, __ffs(sg_dma_len(sg)));
 
-	ret = percpu_ref_init(&map->refs, dma_buf_io_map_refs_cb, 0, GFP_KERNEL);
-	if (ret)
-		return ret;
-	init_completion(&map->drained);
-	map->min_seg_shift = seg_shift;
-	map->ctx = ctx;
-	return 0;
+	return dma_buf_io_init_map_shift(ctx, map, seg_shift);
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_io_init_map, "DMA_BUF");
 
-static struct dma_buf_io_map *__dma_buf_io_create_map(struct dma_buf_io_ctx *ctx)
+/**
+ * dma_buf_io_create_map_locked - Create a new or reference an existing map.
+ * @ctx:	[in]	dma-buf I/O context
+ *
+ * Same as dma_buf_io_create_map() for a caller that already holds the
+ * dma-buf reservation lock, such as a stacking driver creating the maps of
+ * its member devices from its own ->map callback.
+ *
+ * Returns a referenced map on success, or ERR_PTR encoded errno otherwise.
+ */
+struct dma_buf_io_map *dma_buf_io_create_map_locked(struct dma_buf_io_ctx *ctx)
 {
 	struct dma_buf *dmabuf = ctx->dmabuf;
 	struct dma_buf_io_map *map;
@@ -112,6 +142,7 @@ static struct dma_buf_io_map *__dma_buf_io_create_map(struct dma_buf_io_ctx *ctx
 	rcu_assign_pointer(ctx->map, map);
 	return map;
 }
+EXPORT_SYMBOL_NS_GPL(dma_buf_io_create_map_locked, "DMA_BUF");
 
 /**
  * dma_buf_io_create_map - Create a new or reference an existing map.
@@ -131,14 +162,32 @@ struct dma_buf_io_map *dma_buf_io_create_map(struct dma_buf_io_ctx *ctx)
 	if (ret)
 		return ERR_PTR(ret);
 
-	map = __dma_buf_io_create_map(ctx);
+	map = dma_buf_io_create_map_locked(ctx);
 	dma_resv_unlock(ctx->dmabuf->resv);
 	return map;
+}
+
+/*
+ * A stacked context pins the maps of its children, so an ancestor's map has
+ * to go first: its in-flight I/O is what keeps the child's map referenced.
+ * Outermost first, or the wait for the child's map would never end.
+ */
+static void dma_buf_io_kill_ancestors(struct dma_buf_io_ctx *ctx, bool dead)
+{
+	struct dma_buf_io_ctx *parent = ctx->parent;
+
+	if (!parent)
+		return;
+	dma_buf_io_kill_ancestors(parent, dead);
+	if (dead)
+		parent->is_dead = true;
+	dma_buf_io_kill_map(parent);
 }
 
 static void dma_buf_io_ctx_shutdown(struct dma_buf_io_ctx *ctx)
 {
 	dma_resv_lock(ctx->dmabuf->resv, NULL);
+	dma_buf_io_kill_ancestors(ctx, true);
 	ctx->is_dead = true;
 	dma_buf_io_kill_map(ctx);
 	dma_resv_unlock(ctx->dmabuf->resv);
@@ -211,17 +260,20 @@ void dma_buf_io_ctx_release(struct dma_buf_io_ctx *ctx)
 	dma_buf_put(ctx->dmabuf);
 	kfree(ctx);
 }
+EXPORT_SYMBOL_NS_GPL(dma_buf_io_ctx_release, "DMA_BUF");
 
 /**
  * dma_buf_io_invalidate_mappings - Invalidate the current map
  * @ctx: 	[in]	dma-buf I/O context
  *
  * Importer's helper for invalidating the current map. Waits for all I/O
- * using the map to complete and destroys the map. Called with the
- * dma-buf reservation lock held.
+ * using the map to complete and destroys the map. If @ctx has a parent,
+ * the maps of its ancestors are destroyed first. Called with the dma-buf
+ * reservation lock held.
  */
 void dma_buf_io_invalidate_mappings(struct dma_buf_io_ctx *ctx)
 {
+	dma_buf_io_kill_ancestors(ctx, false);
 	dma_buf_io_kill_map(ctx);
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_io_invalidate_mappings, "DMA_BUF");
