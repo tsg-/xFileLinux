@@ -303,6 +303,14 @@ bool __blk_crypto_bio_prep(struct bio **bio_ptr)
 	if (blk_crypto_config_supported_natively(bio->bi_bdev,
 						 &bc_key->crypto_cfg))
 		return true;
+	/*
+	 * The fallback encrypts from the data pages, which a dma-buf bio does
+	 * not have.
+	 */
+	if (op_is_dmabuf(bio->bi_opf)) {
+		bio->bi_status = BLK_STS_NOTSUPP;
+		goto fail;
+	}
 	if (blk_crypto_fallback_bio_prep(bio_ptr))
 		return true;
 fail:
