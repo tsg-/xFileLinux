@@ -591,6 +591,13 @@ static void raid0_map_submit_bio(struct mddev *mddev, struct bio *bio)
 		return;
 	}
 
+	if (op_is_dmabuf(bio->bi_opf) &&
+	    !md_dmabuf_remap(bio, tmp_dev->bdev)) {
+		bio->bi_status = BLK_STS_NOTSUPP;
+		bio_endio(bio);
+		return;
+	}
+
 	bio_set_dev(bio, tmp_dev->bdev);
 	bio->bi_iter.bi_sector = sector + zone->dev_start +
 		tmp_dev->data_offset;
@@ -631,6 +638,28 @@ static bool raid0_make_request(struct mddev *mddev, struct bio *bio)
 
 	raid0_map_submit_bio(mddev, bio);
 	return true;
+}
+
+static int raid0_init_dma_buf_io_ctx(struct mddev *mddev,
+				     struct dma_buf_io_ctx *ctx)
+{
+	struct r0conf *conf = mddev->private;
+	int i;
+
+	/* a chunk boundary is a dma-buf offset, which has to stay 4k aligned */
+	if (!conf || mddev->chunk_sectors & (PAGE_SECTORS - 1))
+		return -EOPNOTSUPP;
+
+	/* zone 0 spans every member, whatever the layout */
+	if (conf->strip_zone[0].nb_dev != mddev->raid_disks)
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < mddev->raid_disks; i++)
+		if (test_bit(Faulty, &conf->devlist[i]->flags))
+			return -EOPNOTSUPP;
+
+	return md_dmabuf_ctx_init(mddev, ctx, conf->devlist,
+				  conf->strip_zone[0].nb_dev);
 }
 
 static void raid0_status(struct seq_file *seq, struct mddev *mddev)
@@ -829,6 +858,7 @@ static struct md_personality raid0_personality=
 	.takeover	= raid0_takeover,
 	.quiesce	= raid0_quiesce,
 	.error_handler	= raid0_error,
+	.init_dma_buf_io_ctx = raid0_init_dma_buf_io_ctx,
 };
 
 static int __init raid0_init(void)
