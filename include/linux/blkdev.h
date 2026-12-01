@@ -1612,6 +1612,19 @@ struct block_device_operations {
 
 int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
 			     struct dma_buf_io_ctx *ctx);
+#ifdef CONFIG_DMA_SHARED_BUFFER
+int bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				     struct dma_buf_io_ctx *parent,
+				     struct dma_buf_io_ctx **out);
+#else
+static inline int
+bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				 struct dma_buf_io_ctx *parent,
+				 struct dma_buf_io_ctx **out)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 #ifdef CONFIG_COMPAT
 extern int blkdev_compat_ptr_ioctl(struct block_device *, blk_mode_t,
