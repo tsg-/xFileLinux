@@ -909,6 +909,16 @@ static bool dm_handle_requeue(struct dm_io *io, bool first_stage)
 	struct mapped_device *md = io->md;
 	bool requeued = false;
 
+	/*
+	 * A requeued bio can end up on md->deferred, which waits for a
+	 * resume. A dma-buf bio must not, see dm_submit_bio().
+	 */
+	if (unlikely(op_is_dmabuf(bio->bi_opf))) {
+		if (handle_requeue)
+			io->status = BLK_STS_AGAIN;
+		return false;
+	}
+
 	if (handle_requeue || handle_polled_eagain) {
 		unsigned long flags;
 
@@ -2090,9 +2100,21 @@ static void dm_submit_bio(struct bio *bio)
 		goto out;
 	}
 
+	/*
+	 * The data of a flush with data is submitted from md->deferred,
+	 * like a bio that arrives while the device is suspended. A dma-buf
+	 * bio cannot wait there: the exporter waits for it with the dma-buf
+	 * reservation held, and a suspend lasts as long as userspace wants.
+	 */
+	if (unlikely(op_is_dmabuf(bio->bi_opf) &&
+		     (bio->bi_opf & REQ_PREFLUSH))) {
+		bio_endio_status(bio, BLK_STS_NOTSUPP);
+		goto out;
+	}
+
 	/* If suspended, queue this IO for later */
 	if (unlikely(test_bit(DMF_BLOCK_IO_FOR_SUSPEND, &md->flags))) {
-		if (bio->bi_opf & REQ_NOWAIT)
+		if ((bio->bi_opf & REQ_NOWAIT) || op_is_dmabuf(bio->bi_opf))
 			bio_wouldblock_error(bio);
 		else if (bio->bi_opf & REQ_RAHEAD)
 			bio_io_error(bio);
