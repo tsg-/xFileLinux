@@ -300,6 +300,9 @@ xfs_file_buffered_read(
 	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
 	ssize_t			ret;
 
+	if (iov_iter_is_dmabuf_map(to))
+		return -EOPNOTSUPP;
+
 	trace_xfs_file_buffered_read(iocb, to);
 
 	ret = xfs_ilock_iocb(iocb, XFS_IOLOCK_SHARED);
@@ -725,6 +728,9 @@ xfs_file_dax_write(
 	ssize_t			ret, error = 0;
 	loff_t			pos;
 
+	if (iov_iter_is_dmabuf_map(from))
+		return -EOPNOTSUPP;
+
 	ret = xfs_ilock_iocb(iocb, iolock);
 	if (ret)
 		return ret;
@@ -765,6 +771,9 @@ xfs_file_buffered_write(
 	ssize_t			ret;
 	bool			cleared_space = false;
 	unsigned int		iolock;
+
+	if (iov_iter_is_dmabuf_map(from))
+		return -EOPNOTSUPP;
 
 write_retry:
 	iolock = XFS_IOLOCK_EXCL;
@@ -1480,25 +1489,19 @@ xfs_file_mmap(
 	return 0;
 }
 
-static bool
-xfs_file_supports_dma_buf_io(
+/*
+ * Direct I/O to devices that need stable pages bounces through the CPU,
+ * so they can't do dma-buf I/O.
+ */
+static u64
+xfs_file_dma_buf_io_tag(
 	struct file		*file)
 {
-	struct inode		*inode = file_inode(file);
-	struct xfs_inode	*ip = XFS_I(inode);
+	struct xfs_inode	*ip = XFS_I(file_inode(file));
 
-	if (!(file->f_flags & O_DIRECT))
-		return false;
-	if (xfs_is_shutdown(ip->i_mount))
-		return false;
-	if (IS_DAX(inode))
-		return false;
-	if (XFS_IS_REALTIME_INODE(ip))
-		return false;
-	if (xfs_is_reflink_inode(ip))
-		return false;
-
-	return true;
+	if (IS_DAX(VFS_I(ip)) || mapping_stable_writes(file->f_mapping))
+		return 0;
+	return bdev_dma_buf_io_tag(xfs_inode_buftarg(ip)->bt_bdev);
 }
 
 static int
@@ -1506,20 +1509,9 @@ xfs_file_init_dma_buf_io_ctx(
 	struct file		*file,
 	struct dma_buf_io_ctx	*ctx)
 {
-	struct inode		*inode = file_inode(file);
-	struct block_device	*bdev = inode->i_sb->s_bdev;
-	struct gendisk		*disk = bdev->bd_disk;
+	struct xfs_inode	*ip = XFS_I(file_inode(file));
 
-	if (xfs_is_shutdown(XFS_I(inode)->i_mount))
-		return -EIO;
-	if (!(file->f_flags & O_DIRECT))
-		return -EINVAL;
-	if (!xfs_file_supports_dma_buf_io(file))
-		return -EOPNOTSUPP;
-	if (!disk->fops->init_dma_buf_io_ctx)
-		return -EOPNOTSUPP;
-
-	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
+	return bdev_init_dma_buf_io_ctx(xfs_inode_buftarg(ip)->bt_bdev, ctx);
 }
 
 const struct file_operations xfs_file_operations = {
@@ -1543,6 +1535,7 @@ const struct file_operations xfs_file_operations = {
 	.fadvise	= xfs_file_fadvise,
 	.remap_file_range = xfs_file_remap_range,
 	.init_dma_buf_io_ctx = xfs_file_init_dma_buf_io_ctx,
+	.dma_buf_io_tag	= xfs_file_dma_buf_io_tag,
 };
 
 const struct file_operations xfs_dir_file_operations = {
