@@ -460,9 +460,21 @@ static loff_t iomap_dio_hole_iter(const struct iomap_iter *iter,
 {
 	loff_t length;
 
-	/* a device mapping cannot be zeroed from the CPU */
-	if (iov_iter_is_dmabuf_map(dio->submit.iter))
-		return -EOPNOTSUPP;
+	if (iov_iter_is_dmabuf_map(dio->submit.iter)) {
+		length = iomap_length(iter);
+
+		/* zero-filling walks the data pages */
+		if (iter->pos < dio->i_size)
+			return -EOPNOTSUPP;
+		/*
+		 * Past EOF there is nothing to zero.
+		 * The read is truncated to i_size before it is reported, so
+		 * step over the hole.
+		 */
+		iov_iter_advance(dio->submit.iter, length);
+		dio->size += length;
+		return length;
+	}
 
 	length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
 
