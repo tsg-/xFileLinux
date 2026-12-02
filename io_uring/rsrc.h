@@ -82,6 +82,16 @@ static inline bool io_ubuf_is_dmabuf(const struct io_mapped_ubuf *imu)
 	return imu->flags & IO_REGBUF_F_DMABUF;
 }
 
+static inline struct io_dmabuf_reg *io_priv_to_dmabuf(void *data)
+{
+	return data;
+}
+
+static inline struct io_dmabuf_reg *io_buf_to_dmabuf(struct io_mapped_ubuf *imu)
+{
+	return io_priv_to_dmabuf(imu->priv);
+}
+
 static inline struct io_mapped_ubuf *
 io_ubuf_take(struct io_mapped_ubuf **slot)
 {

@@ -263,7 +263,7 @@ static void io_queue_dmabuf_release(struct io_mapped_ubuf *imu)
 
 static void io_release_dmabuf_reg(void *priv)
 {
-	struct io_dmabuf_reg *reg = priv;
+	struct io_dmabuf_reg *reg = io_priv_to_dmabuf(priv);
 
 	fput(reg->target_file);
 	dma_buf_io_ctx_release(reg->ctx);
@@ -1226,7 +1226,7 @@ static int io_import_dmabuf(struct io_kiocb *req, int ddir,
 			    size_t len, size_t offset,
 			    unsigned int issue_flags)
 {
-	struct io_dmabuf_reg *reg = imu->priv;
+	struct io_dmabuf_reg *reg = io_buf_to_dmabuf(imu);
 	struct dma_buf_io_map *map;
 
 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
