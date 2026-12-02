@@ -8446,6 +8446,16 @@ static int md_ioctl(struct block_device *bdev, blk_mode_t mode,
 	if (suspend)
 		noio_flags = memalloc_noio_save();
 
+	/*
+	 * A dma-buf registration holds the array open, so the opener check
+	 * above passes when the registrant is the one stopping the array.
+	 * The registration still uses the members and the personality.
+	 */
+	if (cmd == STOP_ARRAY && atomic_read(&mddev->dmabuf_ctxs)) {
+		err = -EBUSY;
+		goto unlock;
+	}
+
 	if (cmd == SET_ARRAY_INFO) {
 		err = __md_set_array_info(mddev, argp);
 		goto unlock;
