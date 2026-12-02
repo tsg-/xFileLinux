@@ -309,6 +309,13 @@ struct target_type {
 #define DM_TARGET_ATOMIC_WRITES		0x00000400
 #define dm_target_supports_atomic_writes(type) ((type)->features & DM_TARGET_ATOMIC_WRITES)
 
+/*
+ * Target submits a dma-buf bio to the devices it maps to with the bio
+ * unchanged apart from its device, sector and size.
+ */
+#define DM_TARGET_DMABUF		0x00000800
+#define dm_target_supports_dmabuf(type) ((type)->features & DM_TARGET_DMABUF)
+
 struct dm_target {
 	struct dm_table *table;
 	struct target_type *type;

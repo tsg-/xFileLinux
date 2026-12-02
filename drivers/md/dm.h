@@ -99,6 +99,25 @@ struct target_type *dm_get_immutable_target_type(struct mapped_device *md);
 
 int dm_setup_md_queue(struct mapped_device *md, struct dm_table *t);
 
+#ifdef CONFIG_DMA_SHARED_BUFFER
+struct dma_buf_io_ctx;
+int dm_init_dma_buf_io_ctx(struct block_device *bdev,
+			   struct dma_buf_io_ctx *ctx);
+void dm_dmabuf_bind(struct mapped_device *md, struct dm_table *old,
+		    struct dm_table *t);
+bool dm_dmabuf_remap(struct dm_table *t, struct bio *clone);
+#else
+static inline void dm_dmabuf_bind(struct mapped_device *md,
+				  struct dm_table *old, struct dm_table *t)
+{
+}
+
+static inline bool dm_dmabuf_remap(struct dm_table *t, struct bio *clone)
+{
+	return false;
+}
+#endif
+
 /*
  * To check whether the target type is bio-based or not (request-based).
  */
