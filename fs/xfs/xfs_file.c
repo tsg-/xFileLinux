@@ -26,6 +26,7 @@
 #include "xfs_reflink.h"
 #include "xfs_file.h"
 
+#include <linux/blkdev.h>
 #include <linux/dax.h>
 #include <linux/falloc.h>
 #include <linux/backing-dev.h>
@@ -298,6 +299,9 @@ xfs_file_buffered_read(
 {
 	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
 	ssize_t			ret;
+
+	if (iov_iter_is_dmabuf_map(to))
+		return -EOPNOTSUPP;
 
 	trace_xfs_file_buffered_read(iocb, to);
 
@@ -724,6 +728,9 @@ xfs_file_dax_write(
 	ssize_t			ret, error = 0;
 	loff_t			pos;
 
+	if (iov_iter_is_dmabuf_map(from))
+		return -EOPNOTSUPP;
+
 	ret = xfs_ilock_iocb(iocb, iolock);
 	if (ret)
 		return ret;
@@ -764,6 +771,9 @@ xfs_file_buffered_write(
 	ssize_t			ret;
 	bool			cleared_space = false;
 	unsigned int		iolock;
+
+	if (iov_iter_is_dmabuf_map(from))
+		return -EOPNOTSUPP;
 
 write_retry:
 	iolock = XFS_IOLOCK_EXCL;
@@ -1479,6 +1489,31 @@ xfs_file_mmap(
 	return 0;
 }
 
+/*
+ * Direct I/O to devices that need stable pages bounces through the CPU,
+ * so they can't do dma-buf I/O.
+ */
+static u64
+xfs_file_dma_buf_io_tag(
+	struct file		*file)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(file));
+
+	if (IS_DAX(VFS_I(ip)) || mapping_stable_writes(file->f_mapping))
+		return 0;
+	return bdev_dma_buf_io_tag(xfs_inode_buftarg(ip)->bt_bdev);
+}
+
+static int
+xfs_file_init_dma_buf_io_ctx(
+	struct file		*file,
+	struct dma_buf_io_ctx	*ctx)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(file));
+
+	return bdev_init_dma_buf_io_ctx(xfs_inode_buftarg(ip)->bt_bdev, ctx);
+}
+
 const struct file_operations xfs_file_operations = {
 	.llseek		= xfs_file_llseek,
 	.read_iter	= xfs_file_read_iter,
@@ -1499,6 +1534,8 @@ const struct file_operations xfs_file_operations = {
 	.fallocate	= xfs_file_fallocate,
 	.fadvise	= xfs_file_fadvise,
 	.remap_file_range = xfs_file_remap_range,
+	.init_dma_buf_io_ctx = xfs_file_init_dma_buf_io_ctx,
+	.dma_buf_io_tag	= xfs_file_dma_buf_io_tag,
 };
 
 const struct file_operations xfs_dir_file_operations = {
