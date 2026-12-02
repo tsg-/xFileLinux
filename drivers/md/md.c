@@ -530,6 +530,8 @@ int mddev_suspend(struct mddev *mddev, bool interruptible)
 				percpu_ref_is_zero(&mddev->active_io));
 	if (err) {
 		percpu_ref_resurrect(&mddev->active_io);
+		/* bios that saw active_io dying wait in md_handle_request() */
+		wake_up(&mddev->sb_wait);
 		mutex_unlock(&mddev->suspend_mutex);
 		return err;
 	}
