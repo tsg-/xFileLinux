@@ -7,8 +7,11 @@
  * the personality swaps in the member's map when it remaps a bio, so the
  * member driver sees a map of its own.
  *
- * Everything below runs under, or only ever touches state protected by, the
- * dma-buf reservation lock, which is the same for the array and its members.
+ * The map and unmap callbacks run under the dma-buf reservation lock, which is
+ * the same for the array and its members. md_dmabuf_remap() reads only the
+ * member list, which does not change once the context is set up, and the map
+ * the bio holds a reference on. The member devices are pinned by dmabuf_ctxs,
+ * which keeps the array from being stopped or changing level.
  */
 #include <linux/blkdev.h>
 #include <linux/dma-buf-io.h>
@@ -89,7 +92,8 @@ static void md_dmabuf_put_members(struct md_dmabuf_ctx *mctx)
 	unsigned int i;
 
 	for (i = 0; i < mctx->nr; i++)
-		dma_buf_io_ctx_release(mctx->member[i].ctx);
+		if (mctx->member[i].ctx)
+			dma_buf_io_ctx_release(mctx->member[i].ctx);
 }
 
 static void md_dma_buf_io_release(struct dma_buf_io_ctx *ctx)
@@ -115,15 +119,16 @@ static const struct dma_buf_io_ops md_dma_buf_io_ops = {
  * @rdevs:	[in]	the devices I/O to the array is submitted to
  * @nr:		[in]	number of entries in @rdevs
  *
- * For a personality's ->init_dma_buf_io_ctx. Fails with the first member's
- * error, so a member that cannot do dma-buf I/O makes the array
- * -EOPNOTSUPP.
+ * For a personality's ->init_dma_buf_io_ctx, which runs under active_io. It
+ * only records the members and counts the context in dmabuf_ctxs, which keeps
+ * the array from being stopped or changing level. md_init_dma_buf_io_ctx()
+ * attaches the members once it has dropped active_io.
  */
 int md_dmabuf_ctx_init(struct mddev *mddev, struct dma_buf_io_ctx *ctx,
 		       struct md_rdev **rdevs, int nr)
 {
 	struct md_dmabuf_ctx *mctx;
-	int i, ret;
+	int i;
 
 	if (nr <= 0 || nr > MD_DMABUF_MAX_MEMBERS)
 		return -EOPNOTSUPP;
@@ -132,28 +137,42 @@ int md_dmabuf_ctx_init(struct mddev *mddev, struct dma_buf_io_ctx *ctx,
 	if (!mctx)
 		return -ENOMEM;
 	mctx->mddev = mddev;
-
-	for (i = 0; i < nr; i++) {
-		struct block_device *bdev = rdevs[i]->bdev;
-
-		ret = bdev_dma_buf_io_ctx_create_child(bdev, ctx,
-						       &mctx->member[i].ctx);
-		if (ret)
-			goto err;
-		mctx->member[i].bdev = bdev;
-		mctx->nr = i + 1;
-	}
+	mctx->nr = nr;
+	for (i = 0; i < nr; i++)
+		mctx->member[i].bdev = rdevs[i]->bdev;
 
 	atomic_inc(&mddev->dmabuf_ctxs);
 	ctx->dev_priv = mctx;
-	ctx->dev_ops = &md_dma_buf_io_ops;
 	return 0;
-err:
-	md_dmabuf_put_members(mctx);
-	kfree(mctx);
-	return ret;
 }
 EXPORT_SYMBOL_GPL(md_dmabuf_ctx_init);
+
+/*
+ * Fails with the first member's error, so a member that cannot do dma-buf I/O
+ * makes the array -EOPNOTSUPP.
+ */
+static int md_dmabuf_attach_members(struct dma_buf_io_ctx *ctx)
+{
+	struct md_dmabuf_ctx *mctx = ctx->dev_priv;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < mctx->nr; i++) {
+		struct md_dmabuf_member *m = &mctx->member[i];
+
+		ret = bdev_dma_buf_io_ctx_create_child(m->bdev, ctx, &m->ctx);
+		if (ret) {
+			md_dmabuf_put_members(mctx);
+			atomic_dec(&mctx->mddev->dmabuf_ctxs);
+			kfree(mctx);
+			ctx->dev_priv = NULL;
+			return ret;
+		}
+	}
+
+	ctx->dev_ops = &md_dma_buf_io_ops;
+	return 0;
+}
 
 /**
  * md_dmabuf_remap - point a dma-buf bio at the map of its new device
@@ -203,7 +222,21 @@ int md_init_dma_buf_io_ctx(struct block_device *bdev,
 		ret = pers->init_dma_buf_io_ctx(mddev, ctx);
 
 	percpu_ref_put(&mddev->active_io);
-	return ret;
+	if (ret)
+		return ret;
+
+	/* the personality has to have filled @ctx with md_dmabuf_ctx_init() */
+	if (WARN_ON_ONCE(!ctx->dev_priv || ctx->dev_ops))
+		return -EINVAL;
+
+	/*
+	 * An attach takes the dma-buf reservation lock, which an exporter can
+	 * hold while it waits for I/O to the array to drain. Under active_io,
+	 * a suspend of the array would wait for that exporter. The members
+	 * stay put without it: stopping the array or changing its level fails
+	 * while dmabuf_ctxs is nonzero.
+	 */
+	return md_dmabuf_attach_members(ctx);
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

@@ -803,8 +803,8 @@ struct md_personality
 	sector_t (*bitmap_sync_size)(struct mddev *mddev, bool previous);
 	sector_t (*bitmap_array_sectors)(struct mddev *mddev, bool previous);
 	/*
-	 * Fill in @ctx for dma-buf I/O to the array, or fail with -EOPNOTSUPP
-	 * if the personality cannot remap such I/O.
+	 * Fill in @ctx for dma-buf I/O to the array with md_dmabuf_ctx_init(),
+	 * or fail with -EOPNOTSUPP if the personality cannot remap such I/O.
 	 */
 	int (*init_dma_buf_io_ctx)(struct mddev *mddev,
 				   struct dma_buf_io_ctx *ctx);
