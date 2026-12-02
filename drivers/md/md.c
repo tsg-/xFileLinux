@@ -404,8 +404,14 @@ check_suspended:
 		percpu_ref_get(&mddev->active_io);
 	} else {
 		if (is_suspended(mddev, bio)) {
-			/* Bail out if REQ_NOWAIT is set for the bio */
-			if (bio->bi_opf & REQ_NOWAIT) {
+			/*
+			 * Bail out if REQ_NOWAIT is set for the bio. A dma-buf
+			 * bio bails out too: it holds a map reference that an
+			 * exporter waits for with the reservation lock held, so
+			 * it must not wait for the array to resume.
+			 */
+			if ((bio->bi_opf & REQ_NOWAIT) ||
+			    op_is_dmabuf(bio->bi_opf)) {
 				bio_wouldblock_error(bio);
 				return true;
 			}
