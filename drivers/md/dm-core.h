@@ -59,6 +59,9 @@ struct mapped_device {
 	 */
 	void __rcu *map;
 
+	/* bumped by a table swap that revokes dma-buf registrations */
+	unsigned int dmabuf_gen;
+
 	unsigned long flags;
 
 	/* Protect queue and type against concurrent access. */
@@ -206,6 +209,9 @@ struct dm_table {
 	bool singleton:1;
 	/* set if all the targets in the table have "flush_bypasses_map" set */
 	bool flush_bypasses_map:1;
+
+	/* dma-buf registrations made with this generation map through us */
+	unsigned int dmabuf_gen;
 
 	/*
 	 * Indicates the rw permissions for the new logical device.  This

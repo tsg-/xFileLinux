@@ -1391,6 +1391,16 @@ void dm_submit_bio_remap(struct bio *clone, struct bio *tgt_clone)
 	 */
 	dm_start_io_acct(io, clone);
 
+	/*
+	 * The device driver needs the map of its own child context. A
+	 * registration revoked by a table swap has none for this table.
+	 */
+	if (unlikely(op_is_dmabuf(tgt_clone->bi_opf)) &&
+	    !dm_dmabuf_remap(tio->ti->table, tgt_clone)) {
+		bio_endio_status(tgt_clone, BLK_STS_NOTSUPP);
+		return;
+	}
+
 	trace_block_bio_remap(tgt_clone, disk_devt(io->md->disk),
 			      tio->old_sector);
 	submit_bio_noacct(tgt_clone);
@@ -1422,6 +1432,18 @@ static void __map_bio(struct bio *clone)
 	int r;
 
 	clone->bi_end_io = clone_endio;
+
+	/*
+	 * A target that has not opted in may rewrite the flags of the bios
+	 * it submits and lose REQ_DMABUF, leaving the map pointer in the
+	 * union where it expects an io_vec, so it never sees a dma-buf bio.
+	 */
+	if (unlikely(op_is_dmabuf(clone->bi_opf) &&
+		     !dm_target_supports_dmabuf(ti->type))) {
+		free_tio(clone);
+		dm_io_dec_pending(io, BLK_STS_NOTSUPP);
+		return;
+	}
 
 	/*
 	 * Map the clone.
@@ -2554,6 +2576,7 @@ static struct dm_table *__bind(struct mapped_device *md, struct dm_table *t,
 	t->mempools = NULL;
 
 	old_map = rcu_dereference_protected(md->map, lockdep_is_held(&md->suspend_lock));
+	dm_dmabuf_bind(md, old_map, t);
 	rcu_assign_pointer(md->map, (void *)t);
 	md->immutable_target_type = dm_table_get_immutable_target_type(t);
 
@@ -3841,6 +3864,9 @@ static const struct block_device_operations dm_blk_dops = {
 	.report_zones = dm_blk_report_zones,
 	.get_unique_id = dm_blk_get_unique_id,
 	.pr_ops = &dm_pr_ops,
+#ifdef CONFIG_DMA_SHARED_BUFFER
+	.init_dma_buf_io_ctx = dm_init_dma_buf_io_ctx,
+#endif
 	.owner = THIS_MODULE
 };
 
