@@ -11,6 +11,7 @@
 
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/dma-buf-io.h>
 #include <linux/blk-crypto-profile.h>
 #include <linux/module.h>
 #include <linux/ratelimit.h>
@@ -217,6 +218,15 @@ static bool bio_crypt_check_alignment(struct bio *bio)
 	struct bvec_iter iter;
 	struct bio_vec bv;
 
+	/*
+	 * A dma-buf bio has no bvecs. Its data units must not straddle a
+	 * segment of the map, which are naturally aligned powers of two.
+	 */
+	if (op_is_dmabuf(bio->bi_opf))
+		return __fls(data_unit_size) <= bio->bi_dmabuf_map->min_seg_shift &&
+		       IS_ALIGNED(bio->bi_iter.bi_size |
+				  bio->bi_iter.bi_offset, data_unit_size);
+
 	bio_for_each_segment(bv, bio, iter) {
 		if (!IS_ALIGNED(bv.bv_len | bv.bv_offset, data_unit_size))
 			return false;
@@ -293,6 +303,14 @@ bool __blk_crypto_bio_prep(struct bio **bio_ptr)
 	if (blk_crypto_config_supported_natively(bio->bi_bdev,
 						 &bc_key->crypto_cfg))
 		return true;
+	/*
+	 * The fallback encrypts from the data pages, which a dma-buf
+	 * bio does not have.
+	 */
+	if (op_is_dmabuf(bio->bi_opf)) {
+		bio->bi_status = BLK_STS_NOTSUPP;
+		goto fail;
+	}
 	if (blk_crypto_fallback_bio_prep(bio_ptr))
 		return true;
 fail:
