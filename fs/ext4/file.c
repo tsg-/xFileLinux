@@ -67,6 +67,14 @@ static bool ext4_should_use_dio(struct kiocb *iocb, struct iov_iter *iter)
 	return IS_ALIGNED(iocb->ki_pos | iov_iter_alignment(iter), dio_align);
 }
 
+static ssize_t ext4_buffered_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	if (iov_iter_is_dmabuf_map(to))
+		return -EOPNOTSUPP;
+
+	return generic_file_read_iter(iocb, to);
+}
+
 static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	ssize_t ret;
@@ -89,7 +97,7 @@ static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		 * taken.
 		 */
 		iocb->ki_flags &= ~IOCB_DIRECT;
-		return generic_file_read_iter(iocb, to);
+		return ext4_buffered_read_iter(iocb, to);
 	}
 
 	ret = iomap_dio_rw(iocb, to, &ext4_iomap_ops, NULL, 0, NULL, 0);
@@ -118,7 +126,7 @@ static ssize_t ext4_dax_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (!IS_DAX(inode)) {
 		inode_unlock_shared(inode);
 		/* Fallback to buffered IO in case we cannot support DAX */
-		return generic_file_read_iter(iocb, to);
+		return ext4_buffered_read_iter(iocb, to);
 	}
 	ret = dax_iomap_rw(iocb, to, &ext4_iomap_ops);
 	inode_unlock_shared(inode);
@@ -145,7 +153,7 @@ static ssize_t ext4_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (iocb->ki_flags & IOCB_DIRECT)
 		return ext4_dio_read_iter(iocb, to);
 
-	return generic_file_read_iter(iocb, to);
+	return ext4_buffered_read_iter(iocb, to);
 }
 
 static ssize_t ext4_file_splice_read(struct file *in, loff_t *ppos,
@@ -290,6 +298,9 @@ static ssize_t ext4_buffered_write_iter(struct kiocb *iocb,
 	struct inode *inode = file_inode(iocb->ki_filp);
 
 	if (iocb->ki_flags & IOCB_NOWAIT)
+		return -EOPNOTSUPP;
+
+	if (iov_iter_is_dmabuf_map(from))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
@@ -607,6 +618,13 @@ out:
 		ssize_t err;
 		loff_t endbyte;
 
+		/*
+		 * A dma-buf iterator can't go through the page cache, so return
+		 * the short write instead of falling back to buffered I/O.
+		 */
+		if (iov_iter_is_dmabuf_map(from))
+			return ret;
+
 		offset = iocb->ki_pos;
 		err = ext4_buffered_write_iter(iocb, from);
 		if (err < 0)
@@ -642,6 +660,9 @@ ext4_dax_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	handle_t *handle;
 	bool extend = false;
 	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (iov_iter_is_dmabuf_map(from))
+		return -EOPNOTSUPP;
 
 	if (iocb->ki_flags & IOCB_NOWAIT) {
 		if (!inode_trylock(inode))
@@ -931,43 +952,19 @@ loff_t ext4_llseek(struct file *file, loff_t offset, int whence)
 	return vfs_setpos(file, offset, maxbytes);
 }
 
-static bool ext4_file_supports_dma_buf_io(struct file *file)
+static u64 ext4_file_dma_buf_io_tag(struct file *file)
 {
 	struct inode *inode = file_inode(file);
 
-	if (!(file->f_flags & O_DIRECT))
-		return false;
-	if (ext4_forced_shutdown(inode->i_sb))
-		return false;
-	if (IS_DAX(inode))
-		return false;
-	if (IS_ENCRYPTED(inode))
-		return false;
-	if (IS_VERITY(inode))
-		return false;
-	if (ext4_dio_alignment(inode) == 0)
-		return false;
-
-	return true;
+	if (!ext4_inode_can_dmabuf_io(inode))
+		return 0;
+	return bdev_dma_buf_io_tag(inode->i_sb->s_bdev);
 }
 
 static int ext4_file_init_dma_buf_io_ctx(struct file *file,
 					 struct dma_buf_io_ctx *ctx)
 {
-	struct inode *inode = file_inode(file);
-	struct block_device *bdev = inode->i_sb->s_bdev;
-	struct gendisk *disk = bdev->bd_disk;
-
-	if (ext4_forced_shutdown(inode->i_sb))
-		return -EIO;
-	if (!(file->f_flags & O_DIRECT))
-		return -EINVAL;
-	if (!ext4_file_supports_dma_buf_io(file))
-		return -EOPNOTSUPP;
-	if (!disk->fops->init_dma_buf_io_ctx)
-		return -EOPNOTSUPP;
-
-	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
+	return bdev_init_dma_buf_io_ctx(file_inode(file)->i_sb->s_bdev, ctx);
 }
 
 const struct file_operations ext4_file_operations = {
@@ -989,6 +986,7 @@ const struct file_operations ext4_file_operations = {
 	.splice_write	= iter_file_splice_write,
 	.fallocate	= ext4_fallocate,
 	.init_dma_buf_io_ctx = ext4_file_init_dma_buf_io_ctx,
+	.dma_buf_io_tag	= ext4_file_dma_buf_io_tag,
 };
 
 const struct inode_operations ext4_file_inode_operations = {
