@@ -7,8 +7,11 @@
  * the personality swaps in the member's map when it remaps a bio, so the
  * member driver sees a map of its own.
  *
- * Everything below runs under, or only ever touches state protected by, the
- * dma-buf reservation lock, which is the same for the array and its members.
+ * The map and unmap callbacks run under the dma-buf reservation lock, which is
+ * the same for the array and its members. md_dmabuf_remap() reads only the
+ * member list, which does not change once the context is set up, and the map
+ * the bio holds a reference on. The member devices are pinned by dmabuf_ctxs,
+ * which keeps the array from being stopped or changing level.
  */
 #include <linux/blkdev.h>
 #include <linux/dma-buf-io.h>
@@ -89,7 +92,8 @@ static void md_dmabuf_put_members(struct md_dmabuf_ctx *mctx)
 	unsigned int i;
 
 	for (i = 0; i < mctx->nr; i++)
-		dma_buf_io_ctx_release(mctx->member[i].ctx);
+		if (mctx->member[i].ctx)
+			dma_buf_io_ctx_release(mctx->member[i].ctx);
 }
 
 static void md_dma_buf_io_release(struct dma_buf_io_ctx *ctx)
@@ -108,52 +112,80 @@ static const struct dma_buf_io_ops md_dma_buf_io_ops = {
 	.release	= md_dma_buf_io_release,
 };
 
-/**
- * md_dmabuf_ctx_init - set up @ctx as a context over the given members
- * @mddev:	[in]	the array
- * @ctx:	[in]	context being created for the array
- * @rdevs:	[in]	the devices I/O to the array is submitted to
- * @nr:		[in]	number of entries in @rdevs
- *
- * For a personality's ->init_dma_buf_io_ctx. Fails with the first member's
- * error, so a member that cannot do dma-buf I/O makes the array
- * -EOPNOTSUPP.
+/*
+ * Attach a child context on each member. Each attach takes the dma-buf
+ * reservation lock, and so does the unwind after a failed attach, so this
+ * runs without an active_io reference: an exporter holding that lock can be
+ * waiting for I/O to the array that a suspend, which waits for active_io,
+ * holds up. Fails with the first member's error, so a member that cannot do
+ * dma-buf I/O makes the array -EOPNOTSUPP.
  */
-int md_dmabuf_ctx_init(struct mddev *mddev, struct dma_buf_io_ctx *ctx,
-		       struct md_rdev **rdevs, int nr)
+static struct md_dmabuf_ctx *md_dmabuf_attach(struct mddev *mddev,
+					      struct dma_buf_io_ctx *ctx,
+					      struct block_device **bdevs,
+					      int nr)
 {
 	struct md_dmabuf_ctx *mctx;
 	int i, ret;
 
-	if (nr <= 0 || nr > MD_DMABUF_MAX_MEMBERS)
-		return -EOPNOTSUPP;
-
 	mctx = kzalloc_flex(*mctx, member, nr);
 	if (!mctx)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	mctx->mddev = mddev;
+	mctx->nr = nr;
+	for (i = 0; i < nr; i++)
+		mctx->member[i].bdev = bdevs[i];
 
 	for (i = 0; i < nr; i++) {
-		struct block_device *bdev = rdevs[i]->bdev;
-
-		ret = bdev_dma_buf_io_ctx_create_child(bdev, ctx,
+		ret = bdev_dma_buf_io_ctx_create_child(bdevs[i], ctx,
 						       &mctx->member[i].ctx);
-		if (ret)
-			goto err;
-		mctx->member[i].bdev = bdev;
-		mctx->nr = i + 1;
+		if (ret) {
+			md_dmabuf_put_members(mctx);
+			kfree(mctx);
+			return ERR_PTR(ret);
+		}
 	}
-
-	atomic_inc(&mddev->dmabuf_ctxs);
-	ctx->dev_priv = mctx;
-	ctx->dev_ops = &md_dma_buf_io_ops;
-	return 0;
-err:
-	md_dmabuf_put_members(mctx);
-	kfree(mctx);
-	return ret;
+	return mctx;
 }
-EXPORT_SYMBOL_GPL(md_dmabuf_ctx_init);
+
+/*
+ * Read the members a dma-buf bio to @mddev can be remapped to, under a short
+ * active_io reference that keeps the personality and its configuration from
+ * changing, and count the registration in dmabuf_ctxs before the reference is
+ * dropped. level_store() and STOP_ARRAY suspend the array and then refuse
+ * while the count is nonzero, so the members stay put until the context is
+ * released. A registration that took active_io before the suspend is counted
+ * by then, and one that did not fails with -EBUSY.
+ *
+ * Return: the number of members, or a negative errno. A positive return
+ * holds a count that the caller has to drop.
+ */
+static int md_dmabuf_members(struct mddev *mddev, struct block_device **bdevs)
+{
+	struct md_personality *pers;
+	int nr = -EOPNOTSUPP;
+
+	if (!percpu_ref_tryget_live(&mddev->active_io))
+		return -EBUSY;
+
+	pers = READ_ONCE(mddev->pers);
+	if (pers && pers->dma_buf_io_members &&
+	    mddev->reshape_position == MaxSector &&
+	    !test_bit(MD_BROKEN, &mddev->flags))
+		nr = pers->dma_buf_io_members(mddev, bdevs,
+					      MD_DMABUF_MAX_MEMBERS);
+
+	/* the personality must not report more members than there is room for */
+	if (WARN_ON_ONCE(nr > MD_DMABUF_MAX_MEMBERS))
+		nr = -EOPNOTSUPP;
+	if (nr == 0)
+		nr = -EOPNOTSUPP;
+	if (nr > 0)
+		atomic_inc(&mddev->dmabuf_ctxs);
+
+	percpu_ref_put(&mddev->active_io);
+	return nr;
+}
 
 /**
  * md_dmabuf_remap - point a dma-buf bio at the map of its new device
@@ -189,21 +221,26 @@ int md_init_dma_buf_io_ctx(struct block_device *bdev,
 			   struct dma_buf_io_ctx *ctx)
 {
 	struct mddev *mddev = bdev->bd_disk->private_data;
-	struct md_personality *pers;
-	int ret = -EOPNOTSUPP;
+	struct block_device *bdevs[MD_DMABUF_MAX_MEMBERS];
+	struct md_dmabuf_ctx *mctx;
+	int nr;
 
-	if (!mddev || !percpu_ref_tryget_live(&mddev->active_io))
+	if (!mddev)
 		return -EBUSY;
 
-	/* the reference keeps the personality from changing under us */
-	pers = READ_ONCE(mddev->pers);
-	if (pers && pers->init_dma_buf_io_ctx &&
-	    mddev->reshape_position == MaxSector &&
-	    !test_bit(MD_BROKEN, &mddev->flags))
-		ret = pers->init_dma_buf_io_ctx(mddev, ctx);
+	nr = md_dmabuf_members(mddev, bdevs);
+	if (nr < 0)
+		return nr;
 
-	percpu_ref_put(&mddev->active_io);
-	return ret;
+	mctx = md_dmabuf_attach(mddev, ctx, bdevs, nr);
+	if (IS_ERR(mctx)) {
+		atomic_dec(&mddev->dmabuf_ctxs);
+		return PTR_ERR(mctx);
+	}
+
+	ctx->dev_priv = mctx;
+	ctx->dev_ops = &md_dma_buf_io_ops;
+	return 0;
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

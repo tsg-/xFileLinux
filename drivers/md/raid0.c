@@ -640,8 +640,8 @@ static bool raid0_make_request(struct mddev *mddev, struct bio *bio)
 	return true;
 }
 
-static int raid0_init_dma_buf_io_ctx(struct mddev *mddev,
-				     struct dma_buf_io_ctx *ctx)
+static int raid0_dma_buf_io_members(struct mddev *mddev,
+				    struct block_device **bdevs, int max)
 {
 	struct r0conf *conf = mddev->private;
 	int i;
@@ -651,15 +651,16 @@ static int raid0_init_dma_buf_io_ctx(struct mddev *mddev,
 		return -EOPNOTSUPP;
 
 	/* zone 0 spans every member, whatever the layout */
-	if (conf->strip_zone[0].nb_dev != mddev->raid_disks)
+	if (conf->strip_zone[0].nb_dev != mddev->raid_disks ||
+	    mddev->raid_disks > max)
 		return -EOPNOTSUPP;
 
-	for (i = 0; i < mddev->raid_disks; i++)
+	for (i = 0; i < mddev->raid_disks; i++) {
 		if (test_bit(Faulty, &conf->devlist[i]->flags))
 			return -EOPNOTSUPP;
-
-	return md_dmabuf_ctx_init(mddev, ctx, conf->devlist,
-				  conf->strip_zone[0].nb_dev);
+		bdevs[i] = conf->devlist[i]->bdev;
+	}
+	return mddev->raid_disks;
 }
 
 static void raid0_status(struct seq_file *seq, struct mddev *mddev)
@@ -858,7 +859,7 @@ static struct md_personality raid0_personality=
 	.takeover	= raid0_takeover,
 	.quiesce	= raid0_quiesce,
 	.error_handler	= raid0_error,
-	.init_dma_buf_io_ctx = raid0_init_dma_buf_io_ctx,
+	.dma_buf_io_members = raid0_dma_buf_io_members,
 };
 
 static int __init raid0_init(void)
