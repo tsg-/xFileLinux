@@ -951,13 +951,6 @@ static bool ext4_file_supports_dma_buf_io(struct file *file)
 	return true;
 }
 
-static bool ext4_file_dma_buf_io_compatible(struct file *file,
-					    struct file *target_file)
-{
-	return file_inode(file)->i_sb == file_inode(target_file)->i_sb &&
-	       ext4_file_supports_dma_buf_io(file);
-}
-
 static int ext4_file_init_dma_buf_io_ctx(struct file *file,
 					 struct dma_buf_io_ctx *ctx)
 {
@@ -996,7 +989,6 @@ const struct file_operations ext4_file_operations = {
 	.splice_write	= iter_file_splice_write,
 	.fallocate	= ext4_fallocate,
 	.init_dma_buf_io_ctx = ext4_file_init_dma_buf_io_ctx,
-	.dma_buf_io_compatible = ext4_file_dma_buf_io_compatible,
 };
 
 const struct inode_operations ext4_file_inode_operations = {

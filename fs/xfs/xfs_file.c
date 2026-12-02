@@ -1501,15 +1501,6 @@ xfs_file_supports_dma_buf_io(
 	return true;
 }
 
-static bool
-xfs_file_dma_buf_io_compatible(
-	struct file		*file,
-	struct file		*target_file)
-{
-	return file_inode(file)->i_sb == file_inode(target_file)->i_sb &&
-	       xfs_file_supports_dma_buf_io(file);
-}
-
 static int
 xfs_file_init_dma_buf_io_ctx(
 	struct file		*file,
@@ -1552,7 +1543,6 @@ const struct file_operations xfs_file_operations = {
 	.fadvise	= xfs_file_fadvise,
 	.remap_file_range = xfs_file_remap_range,
 	.init_dma_buf_io_ctx = xfs_file_init_dma_buf_io_ctx,
-	.dma_buf_io_compatible = xfs_file_dma_buf_io_compatible,
 };
 
 const struct file_operations xfs_dir_file_operations = {

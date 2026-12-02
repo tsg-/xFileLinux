@@ -27,7 +27,6 @@ enum {
 
 struct io_dmabuf_reg {
 	struct dma_buf_io_ctx	*ctx;
-	struct file		*target_file;
 };
 
 struct io_kiocb;
