@@ -25,11 +25,8 @@ enum {
 	IO_REGBUF_IMPORT_ALLOW_DMABUF	= 1U << 1,
 };
 
-struct io_dmabuf_reg {
-	struct dma_buf_io_ctx	*ctx;
-};
-
 struct io_kiocb;
+struct dma_buf_io_ctx;
 
 struct io_rsrc_put {
 	u64 tag;
@@ -81,12 +78,12 @@ static inline bool io_ubuf_is_dmabuf(const struct io_mapped_ubuf *imu)
 	return imu->flags & IO_REGBUF_F_DMABUF;
 }
 
-static inline struct io_dmabuf_reg *io_priv_to_dmabuf(void *data)
+static inline struct dma_buf_io_ctx *io_priv_to_dmabuf(void *data)
 {
 	return data;
 }
 
-static inline struct io_dmabuf_reg *io_buf_to_dmabuf(struct io_mapped_ubuf *imu)
+static inline struct dma_buf_io_ctx *io_buf_to_dmabuf(struct io_mapped_ubuf *imu)
 {
 	return io_priv_to_dmabuf(imu->priv);
 }

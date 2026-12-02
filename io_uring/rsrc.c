@@ -145,7 +145,7 @@ static int io_register_dmabuf(struct io_ring_ctx *ctx,
 			      struct io_mapped_ubuf **pimu)
 {
 	struct io_mapped_ubuf *imu = NULL;
-	struct io_dmabuf_reg *reg = NULL;
+	struct dma_buf_io_ctx *dmabuf_ctx;
 	struct file *target_file = NULL;
 	struct dma_buf *dmabuf = NULL;
 	int ret;
@@ -157,14 +157,9 @@ static int io_register_dmabuf(struct io_ring_ctx *ctx,
 	if (desc->uaddr || desc->size)
 		return -EINVAL;
 
-	reg = kzalloc(sizeof(*reg), GFP_KERNEL);
-	if (!reg)
-		return -ENOMEM;
 	imu = kzalloc(sizeof(*imu), GFP_KERNEL);
-	if (!imu) {
-		ret = -ENOMEM;
-		goto err;
-	}
+	if (!imu)
+		return -ENOMEM;
 
 	ret = -EBADF;
 	target_file = fget(desc->target_fd);
@@ -186,7 +181,7 @@ static int io_register_dmabuf(struct io_ring_ctx *ctx,
 	}
 
 	ret = dma_buf_io_ctx_create(target_file, dmabuf, DMA_BIDIRECTIONAL,
-				    &reg->ctx);
+				    &dmabuf_ctx);
 	if (ret)
 		goto err;
 
@@ -197,13 +192,12 @@ static int io_register_dmabuf(struct io_ring_ctx *ctx,
 	imu->flags = IO_REGBUF_F_DMABUF;
 	imu->dmabuf_dir = DMA_BIDIRECTIONAL;
 	imu->release = io_release_dmabuf_reg;
-	imu->priv = reg;
+	imu->priv = dmabuf_ctx;
 	*pimu = imu;
 	dma_buf_put(dmabuf);
 	return 0;
 err:
 	kfree(imu);
-	kfree(reg);
 	if (target_file)
 		fput(target_file);
 	if (dmabuf)
@@ -263,10 +257,7 @@ static void io_queue_dmabuf_release(struct io_mapped_ubuf *imu)
 
 static void io_release_dmabuf_reg(void *priv)
 {
-	struct io_dmabuf_reg *reg = io_priv_to_dmabuf(priv);
-
-	dma_buf_io_ctx_release(reg->ctx);
-	kfree(reg);
+	dma_buf_io_ctx_release(io_priv_to_dmabuf(priv));
 }
 
 static void io_buffer_unmap(struct io_ring_ctx *ctx, struct io_mapped_ubuf **slot)
@@ -1202,23 +1193,23 @@ static int io_import_dmabuf(struct io_kiocb *req, int ddir,
 			    size_t len, size_t offset,
 			    unsigned int issue_flags)
 {
-	struct io_dmabuf_reg *reg = io_buf_to_dmabuf(imu);
+	struct dma_buf_io_ctx *dmabuf_ctx = io_buf_to_dmabuf(imu);
 	struct dma_buf_io_map *map;
 
 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
 		return -EOPNOTSUPP;
 	if (!len)
 		return -EFAULT;
-	if (unlikely(!dma_buf_io_file_compatible(reg->ctx, req->file)))
+	if (unlikely(!dma_buf_io_file_compatible(dmabuf_ctx, req->file)))
 		return -EBADF;
 
 	map = req->dmabuf_map;
 	if (!map) {
-		map = dma_buf_io_get_map(reg->ctx);
+		map = dma_buf_io_get_map(dmabuf_ctx);
 		if (unlikely(!map)) {
 			if (!(issue_flags & IO_URING_F_IOWQ))
 				return -EAGAIN;
-			map = dma_buf_io_create_map(reg->ctx);
+			map = dma_buf_io_create_map(dmabuf_ctx);
 			if (IS_ERR(map))
 				return PTR_ERR(map);
 		}
@@ -1396,14 +1387,11 @@ static void io_dmabuf_import_punts_without_iowq_test(struct kunit *test)
 	struct dma_buf_io_ctx ctx = {
 		.importer_tag = 1,
 	};
-	struct io_dmabuf_reg reg = {
-		.ctx = &ctx,
-	};
 	struct io_mapped_ubuf imu = {
 		.ubuf = 0,
 		.ubuf_end = PAGE_SIZE,
 		.flags = IO_REGBUF_F_DMABUF,
-		.priv = &reg,
+		.priv = &ctx,
 	};
 	struct file file = {
 		.f_op = &fops,
@@ -1439,14 +1427,11 @@ static void io_dmabuf_import_rejects_incompatible_file_test(struct kunit *test)
 	struct dma_buf_io_ctx ctx = {
 		.importer_tag = 1,
 	};
-	struct io_dmabuf_reg reg = {
-		.ctx = &ctx,
-	};
 	struct io_mapped_ubuf imu = {
 		.ubuf = 0,
 		.ubuf_end = PAGE_SIZE,
 		.flags = IO_REGBUF_F_DMABUF,
-		.priv = &reg,
+		.priv = &ctx,
 	};
 	struct file request_file = {
 		.f_op = &request_fops,
