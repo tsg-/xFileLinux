@@ -1961,6 +1961,7 @@ struct file_operations {
 	int (*init_dma_buf_io_ctx)(struct file *, struct dma_buf_io_ctx *);
 	bool (*dma_buf_io_compatible)(struct file *file,
 				      struct file *target_file);
+	u64 (*dma_buf_io_tag)(struct file *file);
 } __randomize_layout;
 
 /* Wrap a directory iterator that needs exclusive inode access */
