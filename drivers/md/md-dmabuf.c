@@ -108,52 +108,73 @@ static const struct dma_buf_io_ops md_dma_buf_io_ops = {
 	.release	= md_dma_buf_io_release,
 };
 
-/**
- * md_dmabuf_ctx_init - set up @ctx as a context over the given members
- * @mddev:	[in]	the array
- * @ctx:	[in]	context being created for the array
- * @rdevs:	[in]	the devices I/O to the array is submitted to
- * @nr:		[in]	number of entries in @rdevs
- *
- * For a personality's ->init_dma_buf_io_ctx. Fails with the first member's
- * error, so a member that cannot do dma-buf I/O makes the array
- * -EOPNOTSUPP.
+/*
+ * Attach a child context on each member. Each attach takes the dma-buf
+ * reservation lock, so this runs without an active_io reference: an
+ * exporter holding that lock can be waiting for I/O that only completes
+ * once a suspend of the array, which waits for active_io, is over.
+ * Returns the first attach error, so a member that cannot do dma-buf I/O
+ * makes the array -EOPNOTSUPP.
  */
-int md_dmabuf_ctx_init(struct mddev *mddev, struct dma_buf_io_ctx *ctx,
-		       struct md_rdev **rdevs, int nr)
+static struct md_dmabuf_ctx *md_dmabuf_attach(struct mddev *mddev,
+					      struct dma_buf_io_ctx *ctx,
+					      struct block_device **bdevs,
+					      int nr)
 {
 	struct md_dmabuf_ctx *mctx;
 	int i, ret;
 
-	if (nr <= 0 || nr > MD_DMABUF_MAX_MEMBERS)
-		return -EOPNOTSUPP;
-
 	mctx = kzalloc_flex(*mctx, member, nr);
 	if (!mctx)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	mctx->mddev = mddev;
 
 	for (i = 0; i < nr; i++) {
-		struct block_device *bdev = rdevs[i]->bdev;
-
-		ret = bdev_dma_buf_io_ctx_create_child(bdev, ctx,
+		ret = bdev_dma_buf_io_ctx_create_child(bdevs[i], ctx,
 						       &mctx->member[i].ctx);
 		if (ret)
 			goto err;
-		mctx->member[i].bdev = bdev;
+		mctx->member[i].bdev = bdevs[i];
 		mctx->nr = i + 1;
 	}
-
-	atomic_inc(&mddev->dmabuf_ctxs);
-	ctx->dev_priv = mctx;
-	ctx->dev_ops = &md_dma_buf_io_ops;
-	return 0;
+	return mctx;
 err:
 	md_dmabuf_put_members(mctx);
 	kfree(mctx);
-	return ret;
+	return ERR_PTR(ret);
 }
-EXPORT_SYMBOL_GPL(md_dmabuf_ctx_init);
+
+/*
+ * Read the members a dma-buf bio to @mddev can be remapped to, under a
+ * short active_io reference that keeps the personality and its
+ * configuration from changing. With @count, also count a registration
+ * before the reference is dropped: level_store() and STOP_ARRAY check
+ * dmabuf_ctxs with active_io drained, so from here on they refuse to
+ * change the array, and the rdevs, which md holds open, stay members.
+ */
+static int md_dmabuf_members(struct mddev *mddev,
+			     struct md_personality **pers,
+			     struct block_device **bdevs, bool count)
+{
+	int nr = -EOPNOTSUPP;
+
+	if (!percpu_ref_tryget_live(&mddev->active_io))
+		return -EBUSY;
+
+	*pers = READ_ONCE(mddev->pers);
+	if (*pers && (*pers)->dma_buf_io_members &&
+	    mddev->reshape_position == MaxSector &&
+	    !test_bit(MD_BROKEN, &mddev->flags))
+		nr = (*pers)->dma_buf_io_members(mddev, bdevs,
+						 MD_DMABUF_MAX_MEMBERS);
+	if (nr == 0 || nr > MD_DMABUF_MAX_MEMBERS)
+		nr = -EOPNOTSUPP;
+	if (nr > 0 && count)
+		atomic_inc(&mddev->dmabuf_ctxs);
+
+	percpu_ref_put(&mddev->active_io);
+	return nr;
+}
 
 /**
  * md_dmabuf_remap - point a dma-buf bio at the map of its new device
@@ -189,20 +210,42 @@ int md_init_dma_buf_io_ctx(struct block_device *bdev,
 			   struct dma_buf_io_ctx *ctx)
 {
 	struct mddev *mddev = bdev->bd_disk->private_data;
-	struct md_personality *pers;
-	int ret = -EOPNOTSUPP;
+	struct block_device *bdevs[MD_DMABUF_MAX_MEMBERS];
+	struct md_personality *pers, *now;
+	struct md_dmabuf_ctx *mctx;
+	int i, nr, ret;
 
-	if (!mddev || !percpu_ref_tryget_live(&mddev->active_io))
+	if (!mddev)
 		return -EBUSY;
 
-	/* the reference keeps the personality from changing under us */
-	pers = READ_ONCE(mddev->pers);
-	if (pers && pers->init_dma_buf_io_ctx &&
-	    mddev->reshape_position == MaxSector &&
-	    !test_bit(MD_BROKEN, &mddev->flags))
-		ret = pers->init_dma_buf_io_ctx(mddev, ctx);
+	nr = md_dmabuf_members(mddev, &pers, bdevs, true);
+	if (nr < 0)
+		return nr;
 
-	percpu_ref_put(&mddev->active_io);
+	mctx = md_dmabuf_attach(mddev, ctx, bdevs, nr);
+	if (IS_ERR(mctx)) {
+		ret = PTR_ERR(mctx);
+		goto out_uncount;
+	}
+
+	/* the array may have failed or been suspended during the attach */
+	ret = md_dmabuf_members(mddev, &now, bdevs, false);
+	if (ret >= 0 && (now != pers || ret != nr))
+		ret = -EBUSY;
+	for (i = 0; ret >= 0 && i < nr; i++)
+		if (bdevs[i] != mctx->member[i].bdev)
+			ret = -EBUSY;
+	if (ret < 0)
+		goto out_put;
+
+	ctx->dev_priv = mctx;
+	ctx->dev_ops = &md_dma_buf_io_ops;
+	return 0;
+out_put:
+	md_dmabuf_put_members(mctx);
+	kfree(mctx);
+out_uncount:
+	atomic_dec(&mddev->dmabuf_ctxs);
 	return ret;
 }
 
