@@ -777,12 +777,3 @@ iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	return iomap_dio_complete(dio);
 }
 EXPORT_SYMBOL_GPL(iomap_dio_rw);
-
-int iomap_file_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
-				   struct dma_buf_io_ctx *ctx)
-{
-	if (IS_DAX(file_inode(file)))
-		return -EOPNOTSUPP;
-	return bdev_init_dma_buf_io_ctx(file, bdev, ctx);
-}
-EXPORT_SYMBOL_GPL(iomap_file_init_dma_buf_io_ctx);
