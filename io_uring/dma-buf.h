@@ -10,7 +10,6 @@
 
 struct io_buf_dma {
 	struct dma_buf_io_ctx		*ctx;
-	struct file			*target_file;
 };
 
 static inline struct io_buf_dma *io_priv_to_dmabuf(void *data)
@@ -71,7 +70,7 @@ static inline int io_attach_dmabuf_map(struct io_kiocb *req,
 		return -EOPNOTSUPP;
 
 	bd = io_buf_to_dmabuf(req->imu);
-	if (req->file != bd->target_file)
+	if (unlikely(!dma_buf_io_file_compatible(bd->ctx, req->file)))
 		return -EBADF;
 	map = dma_buf_io_get_map(bd->ctx, nowait);
 	if (unlikely(IS_ERR(map)))
