@@ -190,7 +190,7 @@ static int io_register_dmabuf(struct io_ring_ctx *ctx,
 	if (ret)
 		goto err;
 
-	reg->target_file = target_file;
+	fput(target_file);
 	imu->ubuf = 0;
 	imu->ubuf_end = dmabuf->size;
 	imu->nr_bvecs = 0;
@@ -265,7 +265,6 @@ static void io_release_dmabuf_reg(void *priv)
 {
 	struct io_dmabuf_reg *reg = io_priv_to_dmabuf(priv);
 
-	fput(reg->target_file);
 	dma_buf_io_ctx_release(reg->ctx);
 	kfree(reg);
 }
@@ -1188,18 +1187,6 @@ int io_sqe_buffers_register(struct io_ring_ctx *ctx, void __user *arg,
 	return ret;
 }
 
-static bool io_dmabuf_file_compatible(struct file *file,
-				      struct file *target_file)
-{
-	if (file == target_file)
-		return true;
-	if (file->f_op != target_file->f_op)
-		return false;
-	if (file->f_op->dma_buf_io_compatible)
-		return file->f_op->dma_buf_io_compatible(file, target_file);
-	return false;
-}
-
 void io_req_drop_dmabuf(struct io_kiocb *req)
 {
 	struct dma_buf_io_map *map;
@@ -1222,7 +1209,7 @@ static int io_import_dmabuf(struct io_kiocb *req, int ddir,
 		return -EOPNOTSUPP;
 	if (!len)
 		return -EFAULT;
-	if (!io_dmabuf_file_compatible(req->file, reg->target_file))
+	if (unlikely(!dma_buf_io_file_compatible(reg->ctx, req->file)))
 		return -EBADF;
 
 	map = req->dmabuf_map;
@@ -1396,10 +1383,19 @@ static void io_dmabuf_import_requires_rw_path_test(struct kunit *test)
 			-EFAULT);
 }
 
+static u64 io_dmabuf_test_tag(struct file *file)
+{
+	return 1;
+}
+
 static void io_dmabuf_import_punts_without_iowq_test(struct kunit *test)
 {
-	static const struct file_operations fops;
-	struct dma_buf_io_ctx ctx = {};
+	static const struct file_operations fops = {
+		.dma_buf_io_tag = io_dmabuf_test_tag,
+	};
+	struct dma_buf_io_ctx ctx = {
+		.importer_tag = 1,
+	};
 	struct io_dmabuf_reg reg = {
 		.ctx = &ctx,
 	};
@@ -1411,13 +1407,13 @@ static void io_dmabuf_import_punts_without_iowq_test(struct kunit *test)
 	};
 	struct file file = {
 		.f_op = &fops,
+		.f_flags = O_DIRECT,
 	};
 	struct io_kiocb req = {
 		.file = &file,
 	};
 	struct iov_iter iter;
 
-	reg.target_file = &file;
 	KUNIT_EXPECT_EQ(test, io_import_reg_buf(&req, ITER_SOURCE, &iter,
 						&imu, 0, 1, 0), -EAGAIN);
 	KUNIT_EXPECT_PTR_EQ(test, req.dmabuf_map, NULL);
@@ -1439,15 +1435,12 @@ static void io_dmabuf_import_rejects_zero_length_test(struct kunit *test)
 
 static void io_dmabuf_import_rejects_incompatible_file_test(struct kunit *test)
 {
-	static const struct file_operations target_fops;
 	static const struct file_operations request_fops;
-	struct dma_buf_io_ctx ctx = {};
-	struct file target_file = {
-		.f_op = &target_fops,
+	struct dma_buf_io_ctx ctx = {
+		.importer_tag = 1,
 	};
 	struct io_dmabuf_reg reg = {
 		.ctx = &ctx,
-		.target_file = &target_file,
 	};
 	struct io_mapped_ubuf imu = {
 		.ubuf = 0,
