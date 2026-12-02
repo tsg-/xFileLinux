@@ -494,6 +494,14 @@ static bool io_rw_should_reissue(struct io_kiocb *req)
 	    !(req->flags & REQ_F_IOPOLL)))
 		return false;
 	/*
+	 * A dma-buf bio that a driver splits can complete from a lower device
+	 * outside io-wq, so test how the request was issued instead: one
+	 * issued blocking keeps its error, as it would in io-wq.
+	 */
+	if ((req->flags & REQ_F_DMABUF) &&
+	    !(rw->kiocb.ki_flags & IOCB_NOWAIT))
+		return false;
+	/*
 	 * If ref is dying, we might be running poll reap from the exit work.
 	 * Don't attempt to reissue from that path, just let it fail with
 	 * -EAGAIN.
