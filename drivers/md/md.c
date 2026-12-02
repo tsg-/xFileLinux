@@ -7213,8 +7213,13 @@ static int do_md_stop(struct mddev *mddev, int mode)
 
 	stop_sync_thread(mddev, true);
 
+	/*
+	 * A dma-buf context holds contexts on the members. Its file can be
+	 * the only opener, which the STOP_ARRAY open check lets through.
+	 */
 	if (mddev->sysfs_active ||
-	    test_bit(MD_RECOVERY_RUNNING, &mddev->recovery)) {
+	    test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
+	    atomic_read(&mddev->dmabuf_ctxs)) {
 		pr_warn("md: %s still in use.\n",mdname(mddev));
 		if (did_freeze) {
 			clear_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
