@@ -155,6 +155,10 @@ int dma_buf_io_ctx_create(struct file *file,
 
 	if (!file->f_op->init_dma_buf_io_ctx)
 		return -EOPNOTSUPP;
+	if (!(file->f_flags & O_DIRECT))
+		return -EINVAL;
+	if (!dma_buf_io_file_tag(file))
+		return -EOPNOTSUPP;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
@@ -182,6 +186,12 @@ int dma_buf_io_ctx_create(struct file *file,
 			 !ctx->dev_ops->release)) {
 		if (ctx->dev_ops && ctx->dev_ops->release)
 			ctx->dev_ops->release(ctx);
+		kfree(ctx);
+		dma_buf_put(dmabuf);
+		return -EINVAL;
+	}
+	if (WARN_ON_ONCE(!ctx->importer_tag)) {
+		ctx->dev_ops->release(ctx);
 		kfree(ctx);
 		dma_buf_put(dmabuf);
 		return -EINVAL;

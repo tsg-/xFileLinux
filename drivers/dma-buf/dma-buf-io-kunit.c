@@ -157,11 +157,18 @@ static int dma_buf_io_test_init_ctx(struct file *file,
 
 	ctx->dev_priv = test;
 	ctx->dev_ops = &dma_buf_io_test_ops;
+	ctx->importer_tag = 1;
 	return 0;
+}
+
+static u64 dma_buf_io_test_tag(struct file *file)
+{
+	return 1;
 }
 
 static const struct file_operations dma_buf_io_test_fops = {
 	.init_dma_buf_io_ctx	= dma_buf_io_test_init_ctx,
+	.dma_buf_io_tag		= dma_buf_io_test_tag,
 };
 
 static struct dma_buf_io_test *
@@ -201,6 +208,7 @@ dma_buf_io_test_create(struct kunit *test)
 	}
 
 	ctx->file.f_op = &dma_buf_io_test_fops;
+	ctx->file.f_flags = O_DIRECT;
 	ctx->file.private_data = ctx;
 	if (dma_buf_io_ctx_create(&ctx->file, ctx->dmabuf,
 				  DMA_BIDIRECTIONAL, &ctx->ctx)) {
