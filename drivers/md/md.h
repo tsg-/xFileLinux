@@ -525,6 +525,7 @@ struct mddev {
 	struct mutex			reconfig_mutex;
 	atomic_t			active;		/* general refcount */
 	atomic_t			openers;	/* number of active opens */
+	atomic_t			dmabuf_ctxs;	/* live dma-buf I/O contexts */
 
 	int				changed;	/* True if we might need to
 							 * reread partition info */
@@ -801,7 +802,26 @@ struct md_personality
 				  unsigned long *sectors, bool previous);
 	sector_t (*bitmap_sync_size)(struct mddev *mddev, bool previous);
 	sector_t (*bitmap_array_sectors)(struct mddev *mddev, bool previous);
+	/*
+	 * Fill @bdevs with the members a dma-buf bio to the array can be
+	 * remapped to and return their number, or fail with -EOPNOTSUPP if
+	 * the personality cannot remap such I/O. Called with active_io held,
+	 * so it must not block, and it must not return more than @max.
+	 */
+	int (*dma_buf_io_members)(struct mddev *mddev,
+				  struct block_device **bdevs, int max);
 };
+
+#ifdef CONFIG_DMA_SHARED_BUFFER
+int md_init_dma_buf_io_ctx(struct block_device *bdev,
+			   struct dma_buf_io_ctx *ctx);
+bool md_dmabuf_remap(struct bio *bio, struct block_device *bdev);
+#else
+static inline bool md_dmabuf_remap(struct bio *bio, struct block_device *bdev)
+{
+	return false;
+}
+#endif
 
 struct md_sysfs_entry {
 	struct attribute attr;

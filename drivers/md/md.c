@@ -404,8 +404,14 @@ check_suspended:
 		percpu_ref_get(&mddev->active_io);
 	} else {
 		if (is_suspended(mddev, bio)) {
-			/* Bail out if REQ_NOWAIT is set for the bio */
-			if (bio->bi_opf & REQ_NOWAIT) {
+			/*
+			 * Bail out if REQ_NOWAIT is set for the bio. A dma-buf
+			 * bio bails out too: it holds a map reference that an
+			 * exporter waits for with the reservation lock held, so
+			 * it must not wait for the array to resume.
+			 */
+			if ((bio->bi_opf & REQ_NOWAIT) ||
+			    op_is_dmabuf(bio->bi_opf)) {
 				bio_wouldblock_error(bio);
 				return true;
 			}
@@ -466,8 +472,12 @@ static void md_submit_bio(struct bio *bio)
 		return;
 	}
 
-	/* bio could be mergeable after passing to underlayer */
-	bio->bi_opf &= ~REQ_NOMERGE;
+	/*
+	 * bio could be mergeable after passing to underlayer, except a dma-buf
+	 * one: the request is mapped from its first bio alone.
+	 */
+	if (!op_is_dmabuf(bio->bi_opf))
+		bio->bi_opf &= ~REQ_NOMERGE;
 
 	md_handle_request(mddev, bio);
 }
@@ -798,6 +808,7 @@ int mddev_init(struct mddev *mddev)
 	timer_setup(&mddev->safemode_timer, md_safemode_timeout, 0);
 	atomic_set(&mddev->active, 1);
 	atomic_set(&mddev->openers, 0);
+	atomic_set(&mddev->dmabuf_ctxs, 0);
 	atomic_set(&mddev->sync_seq, 0);
 	spin_lock_init(&mddev->lock);
 	init_waitqueue_head(&mddev->sb_wait);
@@ -4101,7 +4112,8 @@ level_store(struct mddev *mddev, const char *buf, size_t len)
 	rv = -EBUSY;
 	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
 	    mddev->reshape_position != MaxSector ||
-	    mddev->sysfs_active)
+	    mddev->sysfs_active ||
+	    atomic_read(&mddev->dmabuf_ctxs))
 		goto out_unlock;
 
 	rv = -EINVAL;
@@ -7203,8 +7215,13 @@ static int do_md_stop(struct mddev *mddev, int mode)
 
 	stop_sync_thread(mddev, true);
 
+	/*
+	 * A dma-buf context holds contexts on the members. Its file can be
+	 * the only opener, which the STOP_ARRAY open check lets through.
+	 */
 	if (mddev->sysfs_active ||
-	    test_bit(MD_RECOVERY_RUNNING, &mddev->recovery)) {
+	    test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
+	    atomic_read(&mddev->dmabuf_ctxs)) {
 		pr_warn("md: %s still in use.\n",mdname(mddev));
 		if (did_freeze) {
 			clear_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
@@ -8692,6 +8709,9 @@ const struct block_device_operations md_fops =
 	.check_events	= md_check_events,
 	.set_read_only	= md_set_read_only,
 	.free_disk	= md_free_disk,
+#ifdef CONFIG_DMA_SHARED_BUFFER
+	.init_dma_buf_io_ctx = md_init_dma_buf_io_ctx,
+#endif
 };
 
 static int md_thread(void *arg)
