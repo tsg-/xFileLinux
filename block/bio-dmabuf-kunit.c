@@ -160,6 +160,17 @@ static void bio_dmabuf_limit_split_test(struct kunit *test)
 	bio_put(bio);
 }
 
+struct bio_dmabuf_test_ended {
+	unsigned int count;
+};
+
+static void bio_dmabuf_test_ended_fn(struct bio *bio)
+{
+	struct bio_dmabuf_test_ended *ended = bio->bi_private;
+
+	ended->count++;
+}
+
 static void bio_dmabuf_zoned_split_rejects_zero_bytes_test(struct kunit *test)
 {
 	struct queue_limits limits = {
@@ -170,15 +181,20 @@ static void bio_dmabuf_zoned_split_rejects_zero_bytes_test(struct kunit *test)
 	struct dma_buf_io_map map = {
 		.seg_shift = PAGE_SHIFT,
 	};
+	struct bio_dmabuf_test_ended ended = {};
 	struct bio *bio, *split;
 	unsigned int segs;
 
 	bio = bio_dmabuf_test_alloc(NULL, &map, WRITE, 0, 3 * PAGE_SIZE);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, bio);
+	bio->bi_end_io = bio_dmabuf_test_ended_fn;
+	bio->bi_private = &ended;
 	split = bio_split_rw(bio, &limits, &segs, &fs_bio_set,
 			     2 * PAGE_SIZE);
 	KUNIT_ASSERT_TRUE(test, IS_ERR(split));
 	KUNIT_EXPECT_EQ(test, PTR_ERR(split), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ended.count, 1U);
+	KUNIT_EXPECT_EQ(test, bio->bi_status, BLK_STS_IOERR);
 	KUNIT_EXPECT_EQ(test, bio->bi_iter.bi_size, 3U * PAGE_SIZE);
 	KUNIT_EXPECT_EQ(test, bio->bi_iter.bi_bvec_done, 0U);
 
