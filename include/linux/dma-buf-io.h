@@ -53,6 +53,12 @@ struct dma_buf_io_ctx {
 
 	/* disk the context was initialised for, 0 if none */
 	dev_t					devt;
+
+	/*
+	 * Set on a context a stacking driver creates for one of its members.
+	 * The parent holds maps of this context for as long as it has any.
+	 */
+	struct dma_buf_io_ctx			*parent;
 };
 
 int dma_buf_io_ctx_create(struct file *file,
@@ -62,6 +68,7 @@ int dma_buf_io_ctx_create(struct file *file,
 void dma_buf_io_ctx_release(struct dma_buf_io_ctx *ctx);
 
 struct dma_buf_io_map *dma_buf_io_create_map(struct dma_buf_io_ctx *ctx);
+struct dma_buf_io_map *dma_buf_io_create_map_locked(struct dma_buf_io_ctx *ctx);
 
 /* Internal helper, see dma_buf_io_get_map() */
 static inline struct dma_buf_io_map *
@@ -124,6 +131,8 @@ static inline void dma_buf_io_map_drop(struct dma_buf_io_map *map)
 void dma_buf_io_invalidate_mappings(struct dma_buf_io_ctx *ctx);
 int dma_buf_io_init_map(struct dma_buf_io_ctx *ctx, struct dma_buf_io_map *map,
 			struct sg_table *sgt);
+int dma_buf_io_init_map_shift(struct dma_buf_io_ctx *ctx,
+			      struct dma_buf_io_map *map, unsigned int seg_shift);
 void dma_buf_io_detach(struct dma_buf_io_ctx *ctx);
 
 #endif
