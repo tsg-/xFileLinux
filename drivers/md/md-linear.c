@@ -201,6 +201,13 @@ static int linear_add(struct mddev *mddev, struct md_rdev *rdev)
 	if (rdev->saved_raid_disk != mddev->raid_disks)
 		return -EINVAL;
 
+	/*
+	 * A dma-buf registration lists the members it attached to. The array
+	 * is suspended here, so no registration can be counted meanwhile.
+	 */
+	if (atomic_read(&mddev->dmabuf_ctxs))
+		return -EBUSY;
+
 	rdev->raid_disk = rdev->saved_raid_disk;
 	rdev->saved_raid_disk = -1;
 
@@ -267,6 +274,12 @@ static bool linear_make_request(struct mddev *mddev, struct bio *bio)
 	}
 
 	md_account_bio(mddev, &bio);
+	if (op_is_dmabuf(bio->bi_opf) &&
+	    !md_dmabuf_remap(bio, tmp_dev->rdev->bdev)) {
+		bio->bi_status = BLK_STS_NOTSUPP;
+		bio_endio(bio);
+		return true;
+	}
 	bio_set_dev(bio, tmp_dev->rdev->bdev);
 	bio->bi_iter.bi_sector = bio->bi_iter.bi_sector -
 		start_sector + data_offset;
@@ -293,6 +306,43 @@ out_of_bounds:
 	       (unsigned long long)start_sector);
 	bio_io_error(bio);
 	return true;
+}
+
+static int linear_dma_buf_io_members(struct mddev *mddev,
+				     struct block_device **bdevs, int max)
+{
+	struct linear_conf *conf = mddev->private;
+	int i;
+
+	/*
+	 * A split point becomes a dma-buf offset, which has to be a multiple
+	 * of 4 KiB. linear splits at max_hw_sectors, which is the rounding
+	 * size, and at the end of each member.
+	 */
+	if (!conf || conf->raid_disks > max ||
+	    mddev->chunk_sectors & ((SZ_4K >> SECTOR_SHIFT) - 1))
+		return -EOPNOTSUPP;
+
+	/*
+	 * With a rounding of 0, linear_set_limits() leaves max_hw_sectors at 0
+	 * and md_submit_bio() splits at the max_sectors stacked from the
+	 * members, which the check above does not cover.
+	 */
+	if (queue_max_sectors(mddev->gendisk->queue) &
+	    ((SZ_4K >> SECTOR_SHIFT) - 1))
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < conf->raid_disks; i++) {
+		struct dev_info *disk = &conf->disks[i];
+
+		if (test_bit(Faulty, &disk->rdev->flags))
+			return -EOPNOTSUPP;
+		if (i + 1 < conf->raid_disks &&
+		    disk->end_sector & ((SZ_4K >> SECTOR_SHIFT) - 1))
+			return -EOPNOTSUPP;
+		bdevs[i] = disk->rdev->bdev;
+	}
+	return conf->raid_disks;
 }
 
 static void linear_status(struct seq_file *seq, struct mddev *mddev)
@@ -330,6 +380,7 @@ static struct md_personality linear_personality = {
 	.size		= linear_size,
 	.quiesce	= linear_quiesce,
 	.error_handler	= linear_error,
+	.dma_buf_io_members = linear_dma_buf_io_members,
 };
 
 static int __init linear_init(void)
