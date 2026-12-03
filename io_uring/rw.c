@@ -319,12 +319,12 @@ static void io_complete_rw(struct kiocb *kiocb, long res)
 	struct io_rw *rw = container_of(kiocb, struct io_rw, kiocb);
 	struct io_kiocb *req = cmd_to_io_kiocb(rw);
 
-	io_req_drop_dmabuf(req);
 	if (!kiocb->dio_complete || !(kiocb->ki_flags & IOCB_DIO_CALLER_COMP)) {
 		if (__io_complete_rw_common(req, res))
 			return;
 		io_req_set_res(req, io_fixup_rw_res(req, res), 0);
 	}
+	io_req_drop_dmabuf(req);
 	req->io_task_work.func = io_req_rw_complete;
 	__io_req_task_work_add(req, IOU_F_TWQ_LAZY_WAKE);
 }
@@ -334,7 +334,6 @@ static void io_complete_rw_iopoll(struct kiocb *kiocb, long res)
 	struct io_rw *rw = container_of(kiocb, struct io_rw, kiocb);
 	struct io_kiocb *req = cmd_to_io_kiocb(rw);
 
-	io_req_drop_dmabuf(req);
 	if (kiocb->ki_flags & IOCB_WRITE)
 		io_req_end_write(req);
 	if (unlikely(res != req->cqe.res)) {
@@ -345,6 +344,7 @@ static void io_complete_rw_iopoll(struct kiocb *kiocb, long res)
 		req->cqe.res = res;
 	}
 
+	io_req_drop_dmabuf(req);
 	/* order with io_iopoll_complete() checking ->iopoll_completed */
 	smp_store_release(&req->iopoll_completed, 1);
 }
@@ -355,11 +355,11 @@ static int kiocb_done(struct io_kiocb *req, ssize_t ret,
 	struct io_rw *rw = io_kiocb_to_cmd(req, struct io_rw);
 	unsigned final_ret = io_fixup_rw_res(req, ret);
 
-	io_req_drop_dmabuf(req);
 	if (ret >= 0 && req->flags & REQ_F_CUR_POS)
 		req->file->f_pos = rw->kiocb.ki_pos;
 	if (ret >= 0 && (rw->kiocb.ki_complete == io_complete_rw)) {
 		if (!__io_complete_rw_common(req, ret)) {
+			io_req_drop_dmabuf(req);
 			/*
 			 * Safe to call io_end from here as we're inline
 			 * from the submission path.
@@ -522,7 +522,8 @@ static void io_req_map_rw(struct io_kiocb *req, const struct iovec *iovec,
 	io->free_iovec = iovec;
 	io->bytes_done = 0;
 	/* can only be fixed buffers, no need to do anything */
-	if (iov_iter_is_bvec(iter) || iter_is_ubuf(iter))
+	if (iov_iter_is_bvec(iter) || iter_is_ubuf(iter) ||
+	    iov_iter_is_dmabuf_map(iter))
 		return;
 	if (!iovec) {
 		unsigned iov_off = 0;
