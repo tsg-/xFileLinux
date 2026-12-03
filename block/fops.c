@@ -1021,6 +1021,60 @@ int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
 }
 EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
 
+#ifdef CONFIG_DMA_SHARED_BUFFER
+/**
+ * bdev_dma_buf_io_ctx_create_child - create a context for a member device
+ * @bdev:	[in]	member block device
+ * @parent:	[in]	context of the stacking device
+ * @out:	[out]	resulting context
+ *
+ * For a stacking driver that submits the I/O of @parent to @bdev. The new
+ * context is on the same dma-buf and direction as @parent, and the file and
+ * O_DIRECT checks are left to whoever created @parent. Only one level of
+ * stacking is supported.
+ */
+int bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				     struct dma_buf_io_ctx *parent,
+				     struct dma_buf_io_ctx **out)
+{
+	struct gendisk *disk = bdev->bd_disk;
+	struct dma_buf_io_ctx *ctx;
+	int ret;
+
+	if (parent->parent)
+		return -EOPNOTSUPP;
+	if (!disk->fops->init_dma_buf_io_ctx)
+		return -EOPNOTSUPP;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->dir = parent->dir;
+	ctx->dmabuf = parent->dmabuf;
+	ctx->parent = parent;
+	get_dma_buf(ctx->dmabuf);
+
+	ret = disk->fops->init_dma_buf_io_ctx(bdev, ctx);
+	if (ret) {
+		dma_buf_put(ctx->dmabuf);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->devt = disk_devt(disk);
+
+	if (WARN_ON_ONCE(!ctx->dev_ops || !ctx->dev_ops->map ||
+			 !ctx->dev_ops->unmap || !ctx->dev_ops->release)) {
+		if (ctx->dev_ops && ctx->dev_ops->release)
+			dma_buf_io_ctx_release(ctx);
+		return -EINVAL;
+	}
+
+	*out = ctx;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bdev_dma_buf_io_ctx_create_child);
+#endif
+
 static int blkdev_init_dma_buf_io_ctx(struct file *file,
 				      struct dma_buf_io_ctx *ctx)
 {
