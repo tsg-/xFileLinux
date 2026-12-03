@@ -1612,6 +1612,19 @@ struct block_device_operations {
 
 int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
 			     struct dma_buf_io_ctx *ctx);
+#ifdef CONFIG_DMA_SHARED_BUFFER
+int bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				     struct dma_buf_io_ctx *parent,
+				     struct dma_buf_io_ctx **out);
+#else
+static inline int
+bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				 struct dma_buf_io_ctx *parent,
+				 struct dma_buf_io_ctx **out)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /**
  * bdev_dma_buf_io_tag - get the dma-buf I/O tag of a block device

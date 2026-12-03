@@ -88,6 +88,58 @@ int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
 }
 EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
 
+#ifdef CONFIG_DMA_SHARED_BUFFER
+/**
+ * bdev_dma_buf_io_ctx_create_child - create a context for a member device
+ * @bdev:	[in]	member block device
+ * @parent:	[in]	context of the stacking device
+ * @out:	[out]	resulting context
+ *
+ * For a stacking driver that submits the I/O of @parent to @bdev. The new
+ * context is on the same dma-buf and direction as @parent. The file, O_DIRECT
+ * and tag checks are left to whoever created @parent, and the child is never
+ * matched against a file. Only one level of stacking is supported.
+ *
+ * Return: On success zero is returned, negative error code on failure.
+ */
+int bdev_dma_buf_io_ctx_create_child(struct block_device *bdev,
+				     struct dma_buf_io_ctx *parent,
+				     struct dma_buf_io_ctx **out)
+{
+	struct dma_buf_io_ctx *ctx;
+	int ret;
+
+	if (parent->parent)
+		return -EOPNOTSUPP;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->dir = parent->dir;
+	ctx->dmabuf = parent->dmabuf;
+	ctx->parent = parent;
+	get_dma_buf(ctx->dmabuf);
+
+	ret = bdev_init_dma_buf_io_ctx(bdev, ctx);
+	if (ret) {
+		dma_buf_put(ctx->dmabuf);
+		kfree(ctx);
+		return ret;
+	}
+
+	if (WARN_ON_ONCE(!ctx->dev_ops || !ctx->dev_ops->map ||
+			 !ctx->dev_ops->unmap || !ctx->dev_ops->release)) {
+		if (ctx->dev_ops && ctx->dev_ops->release)
+			dma_buf_io_ctx_release(ctx);
+		return -EINVAL;
+	}
+
+	*out = ctx;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bdev_dma_buf_io_ctx_create_child);
+#endif
+
 static void bdev_write_inode(struct block_device *bdev)
 {
 	struct inode *inode = BD_INODE(bdev);
