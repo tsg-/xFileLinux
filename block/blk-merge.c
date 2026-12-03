@@ -304,7 +304,7 @@ struct bio *bio_split_rw(struct bio *bio, const struct queue_limits *lim,
 		u64 max_bytes_by_segs;
 
 		if (WARN_ON_ONCE(!seg_shift || seg_shift >= 63))
-			return ERR_PTR(-EINVAL);
+			goto err_inval;
 
 		offset = bio->bi_iter.bi_bvec_done & ((1ULL << seg_shift) - 1);
 		max_bytes_by_segs = (u64)lim->max_segments << seg_shift;
@@ -320,7 +320,7 @@ struct bio *bio_split_rw(struct bio *bio, const struct queue_limits *lim,
 			return NULL;
 		}
 		if (bytes < bio_split_alignment(bio, lim))
-			return ERR_PTR(-EINVAL);
+			goto err_inval;
 		goto split;
 	}
 
@@ -349,6 +349,10 @@ struct bio *bio_split_rw(struct bio *bio, const struct queue_limits *lim,
 
 	*segs = nsegs;
 	return NULL;
+err_inval:
+	/* an error pointer means the bio has been ended, as for REQ_NOWAIT */
+	bio_io_error(bio);
+	return ERR_PTR(-EINVAL);
 split:
 	/*
 	 * We can't sanely support splitting for a REQ_NOWAIT bio. End it
