@@ -398,8 +398,16 @@ static struct iovec *__io_import_iovec(int ddir, struct io_kiocb *req,
 	if (opcode == IORING_OP_READ_FIXED || opcode == IORING_OP_WRITE_FIXED) {
 		ret = io_import_reg_buf(req, ddir, iter, req->imu, rw->addr,
 					rw->len, issue_flags);
-		if (ret)
+		if (ret) {
+			/*
+			 * No dma-buf map yet. This runs before io_rw_init_file()
+			 * sets REQ_F_NOWAIT, so without it an RWF_NOWAIT request
+			 * is punted to io-wq, where the map gets created.
+			 */
+			if (ret == -EAGAIN && (rw->flags & RWF_NOWAIT))
+				req->flags |= REQ_F_NOWAIT;
 			return ERR_PTR(ret);
+		}
 		return NULL;
 	}
 
