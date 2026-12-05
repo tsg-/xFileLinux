@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Fri, 16 Oct 2026 08:57:09 +0530
+Subject: [PATCH] xfs: support dma-buf registered buffers for direct I/O
+
+Add the init_dma_buf_io_ctx fop for XFS files. XFS picks the device and
+calls the iomap layer with the relevant device.
+
+Refuse the iterator from every CPU-copy path: DAX, buffered fallback
+from a -ENOTBLK direct write, and reads or writes without O_DIRECT.
+
+If a file is switched between the data and realtime devices after
+registration, the block layer cross-device check refuses the I/O.
+
+[v6.12 backport notes]
+Adapted onto v6.12 fs/xfs/xfs_file.c (1 conflict, context only):
+the conflicted hunk sits beside the IOCB_ATOMIC validation block
+in xfs_file_write_iter() (v6.15), which v6.12 does not have. Only
+the dmabuf guard is taken. The zoned-inode buffered-write branch
+(2e2383405824 / 058dd70c65ab, v6.15) is also absent and its context
+is dropped. .init_dma_buf_io_ctx goes next to .write_iter in the
+v6.12 table, where .mmap is still xfs_file_mmap (no .mmap_prepare
+before 6528d29b46d8, v6.17).
+
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ fs/xfs/xfs_file.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/fs/xfs/xfs_file.c b/fs/xfs/xfs_file.c
+index 4a1e3704a853..a3c7ca0321f8 100644
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@ -302,6 +302,11 @@ xfs_file_read_iter(
+ 	if (xfs_is_shutdown(mp))
+ 		return -EIO;
+ 
++	/* a device mapping can only be read by a direct I/O bio */
++	if (iov_iter_is_dmabuf_map(to) &&
++	    (IS_DAX(inode) || !(iocb->ki_flags & IOCB_DIRECT)))
++		return -EOPNOTSUPP;
++
+ 	if (IS_DAX(inode))
+ 		ret = xfs_file_dax_read(iocb, to);
+ 	else if (iocb->ki_flags & IOCB_DIRECT)
+@@ -1023,6 +1028,11 @@ xfs_file_write_iter(
+ 	if (xfs_is_shutdown(ip->i_mount))
+ 		return -EIO;
+ 
++	/* a device mapping can only be written by a direct I/O bio */
++	if (iov_iter_is_dmabuf_map(from) &&
++	    (IS_DAX(inode) || !(iocb->ki_flags & IOCB_DIRECT)))
++		return -EOPNOTSUPP;
++
+ 	if (IS_DAX(inode))
+ 		return xfs_file_dax_write(iocb, from);
+ 
+@@ -1036,6 +1046,9 @@ xfs_file_write_iter(
+ 		ret = xfs_file_dio_write(iocb, from);
+ 		if (ret != -ENOTBLK)
+ 			return ret;
++		/* the page cache cannot copy from a device mapping */
++		if (iov_iter_is_dmabuf_map(from))
++			return -EOPNOTSUPP;
+ 	}
+ 
+ 	if (xfs_is_zoned_inode(ip))
+@@ -1845,10 +1858,26 @@ xfs_file_mmap_prepare(
+ 	return 0;
+ }
+ 
++/*
++ * A realtime file's data lives on the realtime device, anything else on the
++ * data device. If a file is switched between them after registration, the
++ * block layer cross-device check refuses the I/O.
++ */
++static int
++xfs_file_init_dma_buf_io_ctx(struct file *file,
++			     struct dma_buf_io_ctx *ctx)
++{
++	struct xfs_inode	*ip = XFS_I(file_inode(file));
++
++	return iomap_file_init_dma_buf_io_ctx(file,
++			xfs_inode_buftarg(ip)->bt_bdev, ctx);
++}
++
+ const struct file_operations xfs_file_operations = {
+ 	.llseek		= xfs_file_llseek,
+ 	.read_iter	= xfs_file_read_iter,
+ 	.write_iter	= xfs_file_write_iter,
++	.init_dma_buf_io_ctx = xfs_file_init_dma_buf_io_ctx,
+ 	.splice_read	= xfs_file_splice_read,
+ 	.splice_write	= iter_file_splice_write,
+ 	.iopoll		= iocb_bio_iopoll,

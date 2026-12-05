@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anuj Gupta <anuj20.g@samsung.com>
+Date: Thu, 29 Oct 2026 16:23:30 +0530
+Subject: [PATCH] block: don't use the bvec fast path for dma-buf bios
+
+bio_may_need_split() reads bi_io_vec, which for dma-buf bios aliases
+bi_dmabuf_map, and interprets the map as a bvec. Always run the full
+split check for dma-buf bios.
+
+[v6.12 backport notes]
+Adapted: bio_may_need_split() has a different body in v6.12 (it
+tests bi_vcnt != 1 first, never dereferences bi_io_vec for an empty
+vector list). A dmabuf bio has bi_vcnt == 0 so v6.12 would already
+take the full split path, but that depends on bio_iov_bvec_set()
+copying iov_iter.nr_segs (0 for a dmabuf iterator). The dmabuf test
+is added up front so it no longer depends on that.
+
+[el10 backport notes]
+el10 bio_may_need_split() compares against lim->min_segment_size; the dma-buf test is added in front of that form.
+
+Fixes: d88e44f43e93 ("block: introduce dma map backed bio type")
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Reviewed-by: Pavel Begunkov <asml.silence@gmail.com>
+Link: https://patch.msgid.link/20261029105330.1427462-1-anuj1072538@gmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+(cherry picked from commit 801bddbf1e4147a69b811c548c35a06a157941b4)
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ block/blk.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/block/blk.h b/block/blk.h
+index e4c433f62dfc..5e4489c5fde3 100644
+--- a/block/blk.h
++++ b/block/blk.h
+@@ -371,6 +371,8 @@ struct bio *bio_split_zone_append(struct bio *bio,
+ static inline bool bio_may_need_split(struct bio *bio,
+ 		const struct queue_limits *lim)
+ {
++	if (op_is_dmabuf(bio->bi_opf))
++		return true;
+ 	if (lim->chunk_sectors)
+ 		return true;
+ 	if (bio->bi_vcnt != 1)

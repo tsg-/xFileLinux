@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Mon, 23 Nov 2026 03:00:46 +0000
+Subject: [PATCH] fix: expose bdev dma-buf context initializer
+
+Factor block-device context checks into an exported helper that
+accepts the target block device. Keep block-file initialization as
+a wrapper around file_bdev(), preserving its behavior.
+
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ block/fops.c           | 12 +++++++++---
+ include/linux/blkdev.h |  3 +++
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/block/fops.c b/block/fops.c
+index 985b1ba25f15..13040503df6a 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -958,10 +958,9 @@ static int blkdev_mmap(struct file *file, struct vm_area_struct *vma)
+ 	return generic_file_mmap(file, vma);
+ }
+ 
+-static int blkdev_init_dma_buf_io_ctx(struct file *file,
+-				      struct dma_buf_io_ctx *ctx)
++int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
++			     struct dma_buf_io_ctx *ctx)
+ {
+-	struct block_device *bdev = file_bdev(file);
+ 	struct gendisk *disk = bdev->bd_disk;
+ 
+ 	if (!(file->f_flags & O_DIRECT))
+@@ -974,6 +973,13 @@ static int blkdev_init_dma_buf_io_ctx(struct file *file,
+ 		return -EOPNOTSUPP;
+ 	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
+ }
++EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
++
++static int blkdev_init_dma_buf_io_ctx(struct file *file,
++				      struct dma_buf_io_ctx *ctx)
++{
++	return bdev_init_dma_buf_io_ctx(file, file_bdev(file), ctx);
++}
+ 
+ const struct file_operations def_blk_fops = {
+ 	.open		= blkdev_open,
+diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
+index 86de65c4bd08..e06cc336b563 100644
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -1654,6 +1654,9 @@ struct block_device_operations {
+ 	int (*alternative_gpt_sector)(struct gendisk *disk, sector_t *sector);
+ };
+ 
++int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
++			     struct dma_buf_io_ctx *ctx);
++
+ #ifdef CONFIG_COMPAT
+ extern int blkdev_compat_ptr_ioctl(struct block_device *, blk_mode_t,
+ 				      unsigned int, unsigned long);

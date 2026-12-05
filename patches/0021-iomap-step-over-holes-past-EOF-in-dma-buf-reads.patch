@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yun Wang <arsenova@a7snv.com>
+Date: Fri, 27 Nov 2026 22:50:51 +0000
+Subject: [PATCH] iomap: step over holes past EOF in dma-buf reads
+
+Test-only port of Yun Wang's fix as folded into [RFC PATCH v3 2/8]
+iomap: add dma-buf direct I/O guards:
+https://lore.kernel.org/all/20261126100721.313677-1-mengmeng.zhao@linux.dev/
+
+[el10 backport notes]
+On 264 iomap_dio_hole_iter() returns an int status, so the past-EOF
+branch steps the iterator with iomap_iter_advance() and returns its
+result instead of the byte count. Returning length would make
+iomap_iter() hit WARN_ON_ONCE(iter->status > 0) and turn a dma-buf
+O_DIRECT read that crosses EOF into -EIO rather than a short read.
+This is the owner-tree test port; the posted upstream version
+(RFC v3 2/8) will replace it.
+
+Signed-off-by: Yun Wang <arsenova@a7snv.com>
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ fs/iomap/direct-io.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c
+index 5e8c24660793..56d5674c9b5e 100644
+--- a/fs/iomap/direct-io.c
++++ b/fs/iomap/direct-io.c
+@@ -517,9 +517,20 @@ static int iomap_dio_hole_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ {
+ 	loff_t length;
+ 
+-	/* a device mapping cannot be zeroed from the CPU */
+-	if (iov_iter_is_dmabuf_map(dio->submit.iter))
+-		return -EOPNOTSUPP;
++	if (iov_iter_is_dmabuf_map(dio->submit.iter)) {
++		length = iomap_length(iter);
++
++		/* a device mapping cannot be zeroed from the CPU */
++		if (iter->pos < dio->i_size)
++			return -EOPNOTSUPP;
++		/*
++		 * Past EOF there is nothing to zero: the read is truncated to
++		 * i_size before it is reported, so step over the hole.
++		 */
++		iov_iter_advance(dio->submit.iter, length);
++		dio->size += length;
++		return iomap_iter_advance(iter, &length);
++	}
+ 
+ 	length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
+ 

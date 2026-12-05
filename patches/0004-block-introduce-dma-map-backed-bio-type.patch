@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pavel Begunkov <asml.silence@gmail.com>
+Date: Wed, 14 Oct 2026 12:02:02 +0100
+Subject: [PATCH] block: introduce dma map backed bio type
+
+Premapped buffers don't require a generic bio_vec since these have
+already been dma mapped. Repurpose the bi_io_vec space to store dmabuf
+maps as they are mutually exclusive.
+
+The bio splitting differs from the normal path because it's already
+pre-mapped and for the block layer it's just an offset into the dma-buf.
+The actual segmentation is only available to the importer driver and not
+the block layer, however, it doesn't contain alignment gaps and we don't
+have to check it. For the same reason we can't precisely split by the
+number of segments, but we use ->min_seg_shift stored in the map to
+calculate the minimum number of bytes a request consisting of
+lim->max_segments full segments can cover and split by that. It's
+stricter and can add extra splitting. E.g. for a {4K, 4G} segmentation,
+the min segment size is 4K, and we'll split it into bios of
+(4K * lim->max_segments) bytes each, but it should be good enough for
+now to cover the most popular use cases.
+
+[v6.12 backport notes]
+Adapted onto v6.12 (conflicts in bio.c, blk-merge.c, blk-mq.c, fops.c,
+blk-mq.h, blk_types.h, bvec.h): - Offset field is bi_bvec_done,
+not bi_offset (b539aeacf8cc not taken).  - No bio_iov_iter_set()
+(8b8755e00847, v7.3) in v6.12. The dmabuf case is added to
+bio_iov_bvec_set(), to the iov_iter_is_bvec() test in bio_iov_iter_get_pages()
+(needed for iomap) and to the one in __blkdev_direct_IO_async().  -
+bio_split_io_at() does not exist; the dmabuf split is added to
+bio_split_rw_at() as bio_split_rw_at_dmabuf(). v6.12 has no start/len
+alignment masks there, so dma_alignment and logical_block_size (or
+zone_write_granularity for writes) are used, and a split that
+would round down to zero is refused with -EINVAL (what fec2e705729d
+adds upstream).  - bdev_has_integrity_csum() and bio_endio_status() do
+not exist. blk_mq_submit_bio() fails a dmabuf bio with BLK_STS_NOTSUPP
+for any disk where blk_get_integrity() is set, because v6.12
+bio_integrity_prep() attaches a PI buffer and calls blk_integrity_generate(),
+which walks the bio as bvecs.  - __bio_clone() hunk dropped: bi_io_vec
+and bi_dmabuf_map are a union and bio_alloc_clone()/bio_init_clone()
+already copy bi_io_vec.  - blk-mq.h: only blk_mq_rq_is_dmabuf()
+taken (no queue_hctx() in v6.12).  - REQ_DMABUF is bit __REQ_ATOMIC
++ 1; blk-mq-debugfs.c gets CMD_FLAG_NAME(DMABUF) because v6.12
+BUILD_BUG_ONs ARRAY_SIZE(cmd_flag_name) against __REQ_NR_BITS.
+
+[el10 backport notes]
+bio_iov_bvec_set() keeps the el10 form (const iter, size from iov_iter_count; the zone-append clamp is elsewhere). The length alignment uses el10 bio_split_alignment(). The dma-buf/integrity refusal in blk_mq_submit_bio() sits after the REQ_POLLED check. Still no bio_split_io_at(), bio_iov_iter_set() or bi_offset on el10 (bio_split_rw_at, bi_bvec_done).
+The __bio_clone() hunk is intentionally not taken: bi_io_vec and bi_dmabuf_map are a union (static_assert-checked), so bio_alloc_clone()/bio_init_clone() already copy the map. The dmabuf split rejects bytes below bio_split_alignment(), matching the ALIGN_DOWN in bio_split_rw_at().
+264 has bio_split_io_at(); the dma-buf split is written as bio_split_io_at_dmabuf() taking the caller's len_align_mask and lim->dma_alignment, as mainline does. bi_bvec_done stays (264 has no bvec_iter.bi_offset). The empty-split guard against bio_split_alignment() is kept.
+
+Suggested-by: Keith Busch <kbusch@kernel.org>
+Signed-off-by: Pavel Begunkov <asml.silence@gmail.com>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Link: https://patch.msgid.link/39b964cf7510f42755188563da63d3d5acaf2aa9.1791975048.git.asml.silence@gmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+(cherry picked from commit d88e44f43e939e6ac0ca8302c6f3c957b33aa5fe)
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ block/bio.c               |  9 ++++++-
+ block/blk-merge.c         | 55 +++++++++++++++++++++++++++++++++++++++
+ block/blk-mq-debugfs.c    |  1 +
+ block/blk-mq.c            |  7 +++++
+ block/fops.c              |  4 +--
+ include/linux/bio.h       |  9 ++++---
+ include/linux/blk-mq.h    |  7 +++++
+ include/linux/blk_types.h | 13 ++++++++-
+ include/linux/bvec.h      |  3 ++-
+ 9 files changed, 99 insertions(+), 9 deletions(-)
+
+diff --git a/block/bio.c b/block/bio.c
+index e726c0e280a8..de7922e8b79c 100644
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -1162,11 +1162,18 @@ void bio_iov_bvec_set(struct bio *bio, const struct iov_iter *iter)
+ {
+ 	WARN_ON_ONCE(bio->bi_max_vecs);
+ 
++	static_assert(offsetof(struct bio, bi_io_vec) ==
++		      offsetof(struct bio, bi_dmabuf_map));
++	static_assert(offsetof(struct iov_iter, bvec) ==
++		      offsetof(struct iov_iter, dmabuf_map));
++
+ 	bio->bi_vcnt = iter->nr_segs;
+ 	bio->bi_io_vec = (struct bio_vec *)iter->bvec;
+ 	bio->bi_iter.bi_bvec_done = iter->iov_offset;
+ 	bio->bi_iter.bi_size = iov_iter_count(iter);
+ 	bio_set_flag(bio, BIO_CLONED);
++	if (iov_iter_is_dmabuf_map(iter))
++		bio->bi_opf |= REQ_NOMERGE | REQ_DMABUF;
+ }
+ 
+ static unsigned int get_contig_folio_len(unsigned int *num_pages,
+@@ -1347,7 +1354,7 @@ int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter,
+ 	if (WARN_ON_ONCE(bio_flagged(bio, BIO_CLONED)))
+ 		return -EIO;
+ 
+-	if (iov_iter_is_bvec(iter)) {
++	if (iov_iter_is_bvec(iter) || iov_iter_is_dmabuf_map(iter)) {
+ 		bio_iov_bvec_set(bio, iter);
+ 		iov_iter_advance(iter, bio->bi_iter.bi_size);
+ 		return 0;
+diff --git a/block/blk-merge.c b/block/blk-merge.c
+index d3115d7469df..37be32e197f2 100644
+--- a/block/blk-merge.c
++++ b/block/blk-merge.c
+@@ -9,6 +9,7 @@
+ #include <linux/blk-integrity.h>
+ #include <linux/part_stat.h>
+ #include <linux/blk-cgroup.h>
++#include <linux/dma-buf-io.h>
+ 
+ #include <trace/events/block.h>
+ 
+@@ -308,6 +309,44 @@ static inline unsigned int bvec_seg_gap(struct bio_vec *bvprv,
+ 	return bv->bv_offset | (bvprv->bv_offset + bvprv->bv_len);
+ }
+ 
++static inline int bio_split_io_at_dmabuf(struct bio *bio,
++		const struct queue_limits *lim, unsigned *segs,
++		unsigned max_bytes, unsigned len_align_mask)
++{
++	unsigned bytes = min(bio->bi_iter.bi_size, max_bytes);
++	unsigned seg_shift = bio->bi_dmabuf_map->min_seg_shift;
++	unsigned offset = bio->bi_iter.bi_bvec_done & ((1U << seg_shift) - 1);
++	u64 max_segs_bytes;
++
++	/*
++	 * dma-buf maps don't expose the underlying segmentation, but they're
++	 * guaranteed to not have alignment gaps, we only need to check the
++	 * start and length alignment.
++	 */
++	if ((bio->bi_iter.bi_bvec_done & lim->dma_alignment) ||
++	    (bio->bi_iter.bi_size & len_align_mask))
++		return -EINVAL;
++
++	/* Presented as a single contiguous range into the dma-buf */
++	*segs = 1;
++
++	/*
++	 * Limit by the number of segments by using the minimal segment size.
++	 * Any I/O consisting of N full segments should be able to cover at
++	 * least N multiplied by the segment size. It's stricter than walking
++	 * the segments and might cause extra splitting.
++	 */
++	max_segs_bytes = (u64)lim->max_segments << seg_shift;
++	bytes = min_t(u64, bytes, max_segs_bytes - offset);
++	if (bytes == bio->bi_iter.bi_size)
++		return 0;
++
++	/* the split path rounds down, don't let that produce an empty bio */
++	if (bytes < bio_split_alignment(bio, lim))
++		return -EINVAL;
++	return bytes;
++}
++
+ /**
+  * bio_split_io_at - check if and where to split a bio
+  * @bio:  [in] bio to be split
+@@ -328,6 +367,19 @@ int bio_split_io_at(struct bio *bio, const struct queue_limits *lim,
+ 	unsigned nsegs = 0, bytes = 0, gaps = 0;
+ 	struct bvec_iter iter;
+ 
++	if (op_is_dmabuf(bio->bi_opf)) {
++		int ret;
++
++		ret = bio_split_io_at_dmabuf(bio, lim, &nsegs, max_bytes,
++					     len_align_mask);
++		if (ret < 0)
++			return ret;
++		if (!ret)
++			goto out;
++		bytes = ret;
++		goto split;
++	}
++
+ 	bio_for_each_bvec(bv, bio, iter) {
+ 		if (bv.bv_offset & lim->dma_alignment ||
+ 		    bv.bv_len & len_align_mask)
+@@ -358,6 +410,7 @@ int bio_split_io_at(struct bio *bio, const struct queue_limits *lim,
+ 		bvprvp = &bvprv;
+ 	}
+ 
++out:
+ 	*segs = nsegs;
+ 	bio->bi_bvec_gap_bit = ffs(gaps);
+ 	return 0;
+@@ -475,6 +528,8 @@ unsigned int blk_recalc_rq_segments(struct request *rq)
+ 
+ 	if (!rq->bio)
+ 		return 0;
++	if (op_is_dmabuf(rq->bio->bi_opf))
++		return 1;
+ 
+ 	switch (bio_op(rq->bio)) {
+ 	case REQ_OP_DISCARD:
+diff --git a/block/blk-mq-debugfs.c b/block/blk-mq-debugfs.c
+index 4088dcd90f81..12fe778e1650 100644
+--- a/block/blk-mq-debugfs.c
++++ b/block/blk-mq-debugfs.c
+@@ -221,6 +221,7 @@ static const char *const cmd_flag_name[] = {
+ 	CMD_FLAG_NAME(DRV),
+ 	CMD_FLAG_NAME(FS_PRIVATE),
+ 	CMD_FLAG_NAME(ATOMIC),
++	CMD_FLAG_NAME(DMABUF),
+ 	CMD_FLAG_NAME(NOUNMAP),
+ };
+ #undef CMD_FLAG_NAME
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 968699277c3d..566af9f7def1 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -3181,6 +3181,13 @@ void blk_mq_submit_bio(struct bio *bio)
+ 		goto queue_exit;
+ 	}
+ 
++	if (unlikely(op_is_dmabuf(bio->bi_opf) &&
++		     blk_get_integrity(bio->bi_bdev->bd_disk))) {
++		bio->bi_status = BLK_STS_NOTSUPP;
++		bio_endio(bio);
++		goto queue_exit;
++	}
++
+ 	bio = __bio_split_to_limits(bio, &q->limits, &nr_segs);
+ 	if (!bio)
+ 		goto queue_exit;
+diff --git a/block/fops.c b/block/fops.c
+index 224472e5621c..1eb7645931f7 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -342,12 +342,12 @@ static ssize_t __blkdev_direct_IO_async(struct kiocb *iocb,
+ 	bio->bi_end_io = blkdev_bio_end_io_async;
+ 	bio->bi_ioprio = iocb->ki_ioprio;
+ 
+-	if (iov_iter_is_bvec(iter)) {
++	if (iov_iter_is_bvec(iter) || iov_iter_is_dmabuf_map(iter)) {
+ 		/*
+ 		 * Users don't rely on the iterator being in any particular
+ 		 * state for async I/O returning -EIOCBQUEUED, hence we can
+ 		 * avoid expensive iov_iter_advance(). Bypass
+-		 * bio_iov_iter_get_pages() and set the bvec directly.
++		 * bio_iov_iter_get_pages() and set the bvec/dmabuf directly.
+ 		 */
+ 		bio_iov_bvec_set(bio, iter);
+ 	} else {
+diff --git a/include/linux/bio.h b/include/linux/bio.h
+index c6433ad7e721..13bc06f03f02 100644
+--- a/include/linux/bio.h
++++ b/include/linux/bio.h
+@@ -80,7 +80,8 @@ static inline bool bio_no_advance_iter(const struct bio *bio)
+ {
+ 	return bio_op(bio) == REQ_OP_DISCARD ||
+ 	       bio_op(bio) == REQ_OP_SECURE_ERASE ||
+-	       bio_op(bio) == REQ_OP_WRITE_ZEROES;
++	       bio_op(bio) == REQ_OP_WRITE_ZEROES ||
++	       op_is_dmabuf(bio->bi_opf);
+ }
+ 
+ static inline void *bio_data(struct bio *bio)
+@@ -397,12 +398,12 @@ static inline void bio_wouldblock_error(struct bio *bio)
+ 
+ /*
+  * Calculate number of bvec segments that should be allocated to fit data
+- * pointed by @iter. If @iter is backed by bvec it's going to be reused
+- * instead of allocating a new one.
++ * pointed by @iter. If @iter is backed by a bvec or a dmabuf, the bvec array /
++ * the dma map are going to be reused, and so no extra allocation is required.
+  */
+ static inline int bio_iov_vecs_to_alloc(struct iov_iter *iter, int max_segs)
+ {
+-	if (iov_iter_is_bvec(iter))
++	if (iov_iter_is_bvec(iter) || iov_iter_is_dmabuf_map(iter))
+ 		return 0;
+ 	return iov_iter_npages(iter, max_segs);
+ }
+diff --git a/include/linux/blk-mq.h b/include/linux/blk-mq.h
+index cae9e857aea4..9100dc65e9d6 100644
+--- a/include/linux/blk-mq.h
++++ b/include/linux/blk-mq.h
+@@ -1026,6 +1026,13 @@ static inline struct blk_mq_hw_ctx *queue_hctx(struct request_queue *q, int id)
+ 	return hctx;
+ }
+ 
++static inline bool blk_mq_rq_is_dmabuf(struct request *rq)
++{
++	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
++		return false;
++	return rq->bio && op_is_dmabuf(rq->bio->bi_opf);
++}
++
+ #define queue_for_each_hw_ctx(q, hctx, i)				\
+ 	for ((i) = 0; (i) < (q)->nr_hw_queues &&			\
+ 	     ({ hctx = queue_hctx((q), i); 1; }); (i)++)
+diff --git a/include/linux/blk_types.h b/include/linux/blk_types.h
+index 5dc061d318a4..c3741ece02ae 100644
+--- a/include/linux/blk_types.h
++++ b/include/linux/blk_types.h
+@@ -275,7 +275,11 @@ struct bio {
+ 
+ 	atomic_t		__bi_cnt;	/* pin count */
+ 
+-	struct bio_vec		*bi_io_vec;	/* the actual vec list */
++	union {
++		struct bio_vec		*bi_io_vec;	/* the actual vec list */
++		/* Driver specific dma map, valid IFF REQ_DMABUF is set */
++		struct dma_buf_io_map	*bi_dmabuf_map;
++	};
+ 
+ 	struct bio_set		*bi_pool;
+ };
+@@ -393,6 +397,7 @@ enum req_flag_bits {
+ 	__REQ_DRV,		/* for driver use */
+ 	__REQ_FS_PRIVATE,	/* for file system (submitter) use */
+ 	__REQ_ATOMIC,		/* for atomic write operations */
++	__REQ_DMABUF,		/* Using premmaped dma buffers */
+ 	/*
+ 	 * Command specific flags, keep last:
+ 	 */
+@@ -425,6 +430,7 @@ enum req_flag_bits {
+ #define REQ_DRV		(__force blk_opf_t)(1ULL << __REQ_DRV)
+ #define REQ_FS_PRIVATE	(__force blk_opf_t)(1ULL << __REQ_FS_PRIVATE)
+ #define REQ_ATOMIC	(__force blk_opf_t)(1ULL << __REQ_ATOMIC)
++#define REQ_DMABUF	(__force blk_opf_t)(1ULL << __REQ_DMABUF)
+ 
+ #define REQ_NOUNMAP	(__force blk_opf_t)(1ULL << __REQ_NOUNMAP)
+ 
+@@ -478,6 +484,11 @@ static inline bool op_is_discard(blk_opf_t op)
+ 	return (op & REQ_OP_MASK) == REQ_OP_DISCARD;
+ }
+ 
++static inline bool op_is_dmabuf(blk_opf_t op)
++{
++	return op & REQ_DMABUF;
++}
++
+ /*
+  * Check if a bio or request operation is a zone management operation.
+  */
+diff --git a/include/linux/bvec.h b/include/linux/bvec.h
+index 0a80e1f9aa20..673e8de3b65a 100644
+--- a/include/linux/bvec.h
++++ b/include/linux/bvec.h
+@@ -85,7 +85,8 @@ struct bvec_iter {
+ 	unsigned int		bi_idx;		/* current index into bvl_vec */
+ 
+ 	unsigned int            bi_bvec_done;	/* number of bytes completed in
+-						   current bvec */
++						   current bvec, or the offset
++						   into a dma-buf map */
+ } __packed __aligned(4);
+ 
+ struct bvec_iter_all {

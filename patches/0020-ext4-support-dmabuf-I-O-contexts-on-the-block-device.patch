@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tushar Gohad <tushar.gohad@intel.com>
+Date: Mon, 24 Aug 2026 14:07:22 +0000
+Subject: [PATCH] ext4: support dmabuf I/O contexts on the block device
+
+The context itself is built by the block driver, so
+->init_dma_buf_io_ctx() only has to vet the inode and forward to s_bdev,
+reporting -EOPNOTSUPP when the driver cannot do dmabuf I/O.
+
+Only O_DIRECT files whose direct I/O takes the plain iomap path can
+register. The registration covers no file range, so it cannot flush or
+invalidate the page cache; O_DIRECT callers handle that themselves. DAX
+files are refused because they have no block path, as is everything
+ext4_dio_alignment() already refuses: fs-verity, journalled data and
+inline data.
+
+Encrypted inodes are rejected, which is stricter than ext4 itself
+requires. DIO does work on them when inline crypto is available, but
+that path has not been exercised here, so it stays out until it has.
+
+[v6.12 backport notes]
+Adapted onto v6.12 fs/ext4/file.c (2 conflicts): the dma-buf guard in
+the buffered-fallback branch of ext4_dio_write_iter() is kept without
+the atomic-write WARN_ON_ONCE context (IOCB_ATOMIC ext4 support, v6.13+,
+is absent), and .init_dma_buf_io_ctx is appended after .fop_flags,
+which in v6.12 has no FOP_DONTCACHE (ae21c0c0ac56) and the table
+has no .setlease. ext4_forced_shutdown() and ext4_dio_alignment()
+exist in v6.12 and are used as written.
+
+[el10 backport notes]
+el10 ext4_dio_write_iter() has WARN_ON_ONCE(IOCB_ATOMIC) in the fallback; both are kept.
+ext4_file_operations keeps 264's FOP_DONTCACHE.
+
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ fs/ext4/file.c | 56 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+index 93240e35ee36..cbfc68495892 100644
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -80,6 +80,9 @@ static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 
+ 	if (!ext4_should_use_dio(iocb, to)) {
+ 		inode_unlock_shared(inode);
++		/* no buffered fallback for dma-buf I/O */
++		if (iov_iter_is_dmabuf_map(to))
++			return -EOPNOTSUPP;
+ 		/*
+ 		 * Fallback to buffered I/O if the operation being performed on
+ 		 * the inode is not supported by direct I/O. The IOCB_DIRECT
+@@ -137,6 +140,11 @@ static ssize_t ext4_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	if (!iov_iter_count(to))
+ 		return 0; /* skip atime */
+ 
++	/* dma-buf I/O must be direct I/O */
++	if (iov_iter_is_dmabuf_map(to) &&
++	    (IS_DAX(inode) || !(iocb->ki_flags & IOCB_DIRECT)))
++		return -EOPNOTSUPP;
++
+ #ifdef CONFIG_FS_DAX
+ 	if (IS_DAX(inode))
+ 		return ext4_dax_read_iter(iocb, to);
+@@ -542,6 +550,9 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 			inode_unlock_shared(inode);
+ 		else
+ 			inode_unlock(inode);
++		/* no buffered fallback for dma-buf I/O */
++		if (iov_iter_is_dmabuf_map(from))
++			return -EOPNOTSUPP;
+ 		return ext4_buffered_write_iter(iocb, from);
+ 	}
+ 
+@@ -609,6 +620,10 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 		 */
+ 		WARN_ON_ONCE(iocb->ki_flags & IOCB_ATOMIC);
+ 
++		/* no buffered fallback for dma-buf I/O */
++		if (iov_iter_is_dmabuf_map(from))
++			return ret ?: -EOPNOTSUPP;
++
+ 		offset = iocb->ki_pos;
+ 		err = ext4_buffered_write_iter(iocb, from);
+ 		if (err < 0)
+@@ -700,6 +715,11 @@ ext4_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 	if (unlikely(ret))
+ 		return ret;
+ 
++	/* dma-buf I/O must be direct I/O */
++	if (iov_iter_is_dmabuf_map(from) &&
++	    (IS_DAX(inode) || !(iocb->ki_flags & IOCB_DIRECT)))
++		return -EOPNOTSUPP;
++
+ #ifdef CONFIG_FS_DAX
+ 	if (IS_DAX(inode))
+ 		return ext4_dax_write_iter(iocb, from);
+@@ -960,6 +980,41 @@ loff_t ext4_llseek(struct file *file, loff_t offset, int whence)
+ 	return vfs_setpos(file, offset, maxbytes);
+ }
+ 
++static bool ext4_file_supports_dma_buf_io(struct file *file)
++{
++	struct inode *inode = file_inode(file);
++
++	if (!(file->f_flags & O_DIRECT))
++		return false;
++	if (ext4_forced_shutdown(inode->i_sb))
++		return false;
++	if (IS_DAX(inode))
++		return false;
++	if (IS_ENCRYPTED(inode))
++		return false;
++	if (IS_VERITY(inode))
++		return false;
++	if (ext4_dio_alignment(inode) == 0)
++		return false;
++
++	return true;
++}
++
++static int ext4_file_init_dma_buf_io_ctx(struct file *file,
++					 struct dma_buf_io_ctx *ctx)
++{
++	struct inode *inode = file_inode(file);
++	struct block_device *bdev = inode->i_sb->s_bdev;
++
++	if (ext4_forced_shutdown(inode->i_sb))
++		return -EIO;
++	if (!(file->f_flags & O_DIRECT))
++		return -EINVAL;
++	if (!ext4_file_supports_dma_buf_io(file))
++		return -EOPNOTSUPP;
++	return iomap_file_init_dma_buf_io_ctx(file, bdev, ctx);
++}
++
+ const struct file_operations ext4_file_operations = {
+ 	.llseek		= ext4_llseek,
+ 	.read_iter	= ext4_file_read_iter,
+@@ -980,6 +1035,7 @@ const struct file_operations ext4_file_operations = {
+ 	.fop_flags	= FOP_MMAP_SYNC | FOP_BUFFER_RASYNC |
+ 			  FOP_DIO_PARALLEL_WRITE |
+ 			  FOP_DONTCACHE,
++	.init_dma_buf_io_ctx = ext4_file_init_dma_buf_io_ctx,
+ };
+ 
+ const struct inode_operations ext4_file_inode_operations = {

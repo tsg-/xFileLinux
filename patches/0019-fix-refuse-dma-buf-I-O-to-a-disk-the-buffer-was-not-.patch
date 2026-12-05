@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tushar Gohad <tushar.gohad@intel.com>
+Date: Fri, 27 Nov 2026 01:22:38 +0000
+Subject: [PATCH] fix: refuse dma-buf I/O to a disk the buffer was not
+ registered for
+
+XFS lets the owner set the realtime flag on any inode without data, so
+a file registered against the data device can later map its extents to
+the realtime device. Nothing below the filesystem checks that a dma-buf
+map belongs to the device a bio is sent to: nvme-pci takes the map from
+the bio with container_of() and blk-mq only gates dma-buf bios on PI.
+The data device's map would then be used for DMA by another device.
+
+Record the disk in the context when bdev_init_dma_buf_io_ctx() succeeds,
+and refuse a dma-buf iterator with -EXDEV when iomap is about to submit
+to a different disk. The check runs at the top of iomap_dio_bio_iter(),
+before any sub-block zeroing, so a refused write issues no I/O, and in
+__iomap_dio_read_simple(), which builds its bio without going through
+iomap_dio_bio_iter(). A context that did not come from the block helper
+has no disk recorded and is refused.
+
+[v6.12 backport notes]
+Adapted onto v6.12: - block/fops.c: the blk_get_integrity() refusal
+(v6.12 stand-in for bdev_has_integrity_csum()) stays in
+bdev_init_dma_buf_io_ctx() ahead of the new ctx->devt assignment.
+- fs/iomap/direct-io.c: the check goes at the top of v6.12
+iomap_dio_bio_iter(), which returns loff_t; -EXDEV is returned
+before the alignment test and before any sub-block zeroing. The
+__iomap_dio_read_simple() hunk is dropped (read-simple path,
+36f199c8d0ee / 335d4b6201ac, v7.3, is not in v6.12). #include
+<linux/dma-buf-io.h> is added for struct dma_buf_io_map; v6.12 has
+no fserror.h include to anchor on.
+
+[el10 backport notes]
+iomap_dio_bio_iter() on el10 has the atomic-write length check at the top; the -EXDEV check follows it.
+iomap_dio_bio_iter() on 264 returns int and has no bdev_iter_is_aligned() test; the -EXDEV check goes ahead of the alignment test. The read-simple hunk is dropped (path absent).
+
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ block/fops.c               |  6 +++++-
+ fs/iomap/direct-io.c       | 13 +++++++++++++
+ fs/xfs/xfs_file.c          |  4 ++--
+ include/linux/dma-buf-io.h |  3 +++
+ 4 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/block/fops.c b/block/fops.c
+index 13040503df6a..c81146ab46e9 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -962,6 +962,7 @@ int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
+ 			     struct dma_buf_io_ctx *ctx)
+ {
+ 	struct gendisk *disk = bdev->bd_disk;
++	int ret;
+ 
+ 	if (!(file->f_flags & O_DIRECT))
+ 		return -EINVAL;
+@@ -971,7 +972,10 @@ int bdev_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
+ 		return -EOPNOTSUPP;
+ 	if (blk_get_integrity(disk))
+ 		return -EOPNOTSUPP;
+-	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++	ret = disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++	if (!ret)
++		ctx->devt = disk_devt(disk);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
+ 
+diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c
+index be47bb767ab6..5e8c24660793 100644
+--- a/fs/iomap/direct-io.c
++++ b/fs/iomap/direct-io.c
+@@ -7,6 +7,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/iomap.h>
+ #include <linux/task_io_accounting_ops.h>
++#include <linux/dma-buf-io.h>
+ #include "internal.h"
+ #include "trace.h"
+ 
+@@ -323,6 +324,14 @@ static inline bool iomap_dio_can_use_fua(const struct iomap *iomap,
+ 	return !bdev_write_cache(iomap->bdev) || bdev_fua(iomap->bdev);
+ }
+ 
++/* the disk behind a file can change after its dma-buf was registered */
++static bool iomap_dio_dmabuf_bdev_ok(const struct iov_iter *iter,
++		struct block_device *bdev)
++{
++	return !iov_iter_is_dmabuf_map(iter) ||
++	       iter->dmabuf_map->ctx->devt == disk_devt(bdev->bd_disk);
++}
++
+ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ {
+ 	const struct iomap *iomap = &iter->iomap;
+@@ -337,6 +346,10 @@ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ 	u64 copied = 0;
+ 	size_t orig_count;
+ 
++	/* before any zeroing, so a refused write issues no I/O */
++	if (!iomap_dio_dmabuf_bdev_ok(dio->submit.iter, iomap->bdev))
++		return -EXDEV;
++
+ 	if ((pos | length) & (bdev_logical_block_size(iomap->bdev) - 1))
+ 		return -EINVAL;
+ 
+diff --git a/fs/xfs/xfs_file.c b/fs/xfs/xfs_file.c
+index a3c7ca0321f8..33e3b8701ff5 100644
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@ -1860,8 +1860,8 @@ xfs_file_mmap_prepare(
+ 
+ /*
+  * A realtime file's data lives on the realtime device, anything else on the
+- * data device. If a file is switched between them after registration, the
+- * block layer cross-device check refuses the I/O.
++ * data device. If a file is switched between them after registration, iomap
++ * refuses the I/O with -EXDEV.
+  */
+ static int
+ xfs_file_init_dma_buf_io_ctx(struct file *file,
+diff --git a/include/linux/dma-buf-io.h b/include/linux/dma-buf-io.h
+index b9bbeca1744f..e4de66e85b8d 100644
+--- a/include/linux/dma-buf-io.h
++++ b/include/linux/dma-buf-io.h
+@@ -50,6 +50,9 @@ struct dma_buf_io_ctx {
+ 
+ 	void					*dev_priv;
+ 	const struct dma_buf_io_ops		*dev_ops;
++
++	/* disk the context was initialised for, 0 if none */
++	dev_t					devt;
+ };
+ 
+ int dma_buf_io_ctx_create(struct file *file,

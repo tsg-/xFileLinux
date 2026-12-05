@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tushar Gohad <tushar.gohad@intel.com>
+Date: Mon, 23 Nov 2026 03:00:51 +0000
+Subject: [PATCH] fix: guard dma-buf iomap direct I/O paths
+
+Reject DMA-BUF maps from iomap paths that copy or zero data through
+the CPU, and expose a registration helper that checks DAX before
+calling the block layer.
+
+[v6.12 backport notes]
+Adapted onto v6.12 fs/iomap/direct-io.c (conflicts in iomap_dio_bio_iter()
+and iomap.h context): - The IOMAP_F_INTEGRITY guard (flag from
+0b10a370529c, v7.1) is dropped; v6.12 iomap never sets it. Integrity
+disks are refused earlier, in bdev_init_dma_buf_io_ctx() and
+blk_mq_submit_bio(), by the blk_get_integrity() test.  - The
+IOMAP_DIO_BOUNCE guard in __iomap_dio_rw() is dropped; v6.12 has no
+direct-I/O bounce path (c9d114846b38, v7.0).  - iomap_dio_hole_iter()
+and iomap_dio_inline_iter() return loff_t in v6.12 (int in v7.4);
+the guards are otherwise unchanged. kmalloc_obj() is not touched.
+- The iomap.h prototype is placed after iomap_dio_bio_end_io()
+because v6.12 has no iomap_dio_read_simple() declarations to sit
+next to.
+
+Signed-off-by: Tushar Gohad <tushar.gohad@intel.com>
+---
+ fs/iomap/direct-io.c  | 23 ++++++++++++++++++++++-
+ include/linux/iomap.h |  3 +++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c
+index 9b74e7a0e779..be47bb767ab6 100644
+--- a/fs/iomap/direct-io.c
++++ b/fs/iomap/direct-io.c
+@@ -502,7 +502,13 @@ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ 
+ static int iomap_dio_hole_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ {
+-	loff_t length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
++	loff_t length;
++
++	/* a device mapping cannot be zeroed from the CPU */
++	if (iov_iter_is_dmabuf_map(dio->submit.iter))
++		return -EOPNOTSUPP;
++
++	length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
+ 
+ 	dio->size += length;
+ 	if (!length)
+@@ -519,6 +525,10 @@ static int iomap_dio_inline_iter(struct iomap_iter *iomi, struct iomap_dio *dio)
+ 	loff_t pos = iomi->pos;
+ 	u64 copied;
+ 
++	/* inline data is copied from the CPU, which a device mapping bypasses */
++	if (iov_iter_is_dmabuf_map(iter))
++		return -EOPNOTSUPP;
++
+ 	if (WARN_ON_ONCE(!iomap_inline_data_valid(iomap)))
+ 		return -EIO;
+ 
+@@ -823,6 +833,17 @@ iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+ }
+ EXPORT_SYMBOL_GPL(iomap_dio_rw);
+ 
++int iomap_file_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
++				   struct dma_buf_io_ctx *ctx)
++{
++	struct inode *inode = file_inode(file);
++
++	if (IS_DAX(inode))
++		return -EOPNOTSUPP;
++	return bdev_init_dma_buf_io_ctx(file, bdev, ctx);
++}
++EXPORT_SYMBOL_GPL(iomap_file_init_dma_buf_io_ctx);
++
+ static int __init iomap_dio_init(void)
+ {
+ 	zero_page = alloc_pages(GFP_KERNEL | __GFP_ZERO,
+diff --git a/include/linux/iomap.h b/include/linux/iomap.h
+index d81fd0b368a6..673e2c6c88f6 100644
+--- a/include/linux/iomap.h
++++ b/include/linux/iomap.h
+@@ -523,6 +523,9 @@ struct iomap_dio *__iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+ ssize_t iomap_dio_complete(struct iomap_dio *dio);
+ void iomap_dio_bio_end_io(struct bio *bio);
+ 
++int iomap_file_init_dma_buf_io_ctx(struct file *file, struct block_device *bdev,
++				   struct dma_buf_io_ctx *ctx);
++
+ #ifdef CONFIG_SWAP
+ struct file;
+ struct swap_info_struct;
