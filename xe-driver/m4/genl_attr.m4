@@ -9,6 +9,10 @@ AC_DEFUN([AC_GENL_REQ_ATTR_CHECK_NOT_PRESENT], [
                         #ifndef GENL_REQ_ATTR_CHECK
                         #error GENL_REQ_ATTR_CHECK is not present
                         #endif
+                        int genl_req_attr_const_probe(const struct genl_info *info)
+                        {
+                                return GENL_REQ_ATTR_CHECK(info, 0);
+                        }
                 ],[
                 ],[
                 ],[
