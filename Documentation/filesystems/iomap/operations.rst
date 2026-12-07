@@ -519,6 +519,10 @@ Return Values
    cache before issuing the I/O to storage.
    The ``begin`` or ``end`` functions may also return
    this value.
+   A dma-buf iterator cannot fall back to buffered I/O: a page invalidation
+   failure is returned as is, and ``-ENOTBLK`` from the filesystem's
+   ``iomap_iter_next_fn`` callback becomes ``-EOPNOTSUPP`` when nothing was
+   transferred, or a short I/O if some data was already transferred.
 
  * ``-EIOCBQUEUED``: The asynchronous direct I/O request has been
    queued and will be completed separately.

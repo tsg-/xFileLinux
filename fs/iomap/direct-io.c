@@ -717,8 +717,11 @@ static int iomap_dio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
  * the correct total number of bytes transferred; this is essential for
  * completing partial requests asynchronously.
  *
- * Returns -ENOTBLK In case of a page invalidation invalidation failure for
- * writes.  The callers needs to fall back to buffered I/O in this case.
+ * Returns -ENOTBLK in case of a page invalidation failure for writes, and
+ * the caller needs to fall back to buffered I/O.  A dma-buf iterator cannot
+ * use that fallback: the invalidation error is returned as is, and a
+ * filesystem -ENOTBLK becomes -EOPNOTSUPP if nothing was transferred, or a
+ * short I/O if some data was already transferred.
  */
 struct iomap_dio *
 __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
@@ -835,7 +838,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 					 * the caller tries again.
 					 */
 					ret = -EAGAIN;
-				} else {
+				} else if (!iov_iter_is_dmabuf_map(iter)) {
 					/* fall back to buffered write */
 					ret = -ENOTBLK;
 				}
@@ -882,6 +885,9 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	if (ret == -ENOTBLK) {
 		wait_for_completion = true;
 		ret = 0;
+		/* a partial transfer is still reported as a short I/O */
+		if (!dio->size && iov_iter_is_dmabuf_map(iter))
+			ret = -EOPNOTSUPP;
 	}
 	if (ret < 0)
 		iomap_dio_set_error(dio, ret);
