@@ -15,6 +15,18 @@ config BLK_DEV_NVME
 	  To compile this driver as a module, choose M here: the
 	  module will be called nvme.
 
+config NVME_DMABUF_KUNIT_TEST
+	bool "KUnit tests for NVMe dma-buf I/O mapping" if !KUNIT_ALL_TESTS
+	depends on KUNIT && BLK_DEV_NVME && DMA_SHARED_BUFFER && 64BIT
+	depends on KUNIT=y || BLK_DEV_NVME=m
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the validation of the scatter-gather table
+	  in nvme_dma_buf_io_map(), using a fake dma-buf exporter. The tests
+	  are compiled into the NVMe PCI driver.
+
+	  If unsure, say N.
+
 config NVME_MULTIPATH
 	bool "NVMe multipath support"
 	depends on NVME_CORE

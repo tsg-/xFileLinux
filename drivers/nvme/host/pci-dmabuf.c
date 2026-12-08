@@ -179,3 +179,7 @@ int __nvme_init_dma_buf_io_ctx(struct nvme_ctrl *ctrl,
 	mutex_unlock(&buf_list->lock);
 	return ret;
 }
+
+#ifdef CONFIG_NVME_DMABUF_KUNIT_TEST
+#include "pci-dmabuf-kunit.c"
+#endif
