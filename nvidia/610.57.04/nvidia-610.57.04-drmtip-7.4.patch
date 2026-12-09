@@ -1,0 +1,272 @@
+--- nvidia-610.57.04.orig/conftest.sh	2026-09-04 07:06:02.311603039 +0000
++++ nvidia-610.57.04/conftest.sh	2026-12-09 05:22:07.011645215 +0000
+@@ -4293,7 +4293,11 @@
+             # in linux-next b86711c6d6e2.
+             #
+             CODE="
++            #if __has_include(<drm/clients/drm_fbdev_helper.h>)
++            #include <drm/clients/drm_fbdev_helper.h>
++            #else
+             #include <drm/drm_fb_helper.h>
++            #endif
+             #if defined(NV_DRM_DRM_CLIENT_SETUP_H_PRESENT)
+             #include <drm/drm_client_setup.h>
+             #elif defined(NV_DRM_CLIENTS_DRM_CLIENT_SETUP_H_PRESENT)
+--- nvidia-610.57.04.orig/nvidia/nv-dmabuf.c	2026-09-04 07:06:02.304724403 +0000
++++ nvidia-610.57.04/nvidia/nv-dmabuf.c	2026-12-09 05:22:07.009489605 +0000
+@@ -1926,7 +1926,11 @@
+         nv_dma_buf->direction = DMA_BIDIRECTIONAL;
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    map_sgt = dma_buf_map_sgt(dma_attach, nv_dma_buf->direction);
++#else
+     map_sgt = dma_buf_map_attachment(dma_attach, nv_dma_buf->direction);
++#endif
+     if (IS_ERR_OR_NULL(map_sgt))
+     {
+         nv_printf(NV_DBG_ERRORS, "Can't map dma attachment!\n");
+@@ -2002,8 +2006,13 @@
+     }
+ 
+     nv_dma_buf = (nv_dma_buf_t *)import_priv;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    dma_buf_unmap_sgt(nv_dma_buf->dma_attach, nv_dma_buf->sgt,
++                      nv_dma_buf->direction);
++#else
+     dma_buf_unmap_attachment(nv_dma_buf->dma_attach, nv_dma_buf->sgt,
+                              nv_dma_buf->direction);
++#endif
+     dma_buf_detach(nv_dma_buf->dma_buf, nv_dma_buf->dma_attach);
+     dma_buf_put(nv_dma_buf->dma_buf);
+ 
+--- nvidia-610.57.04.orig/nvidia/os-interface.c	2026-09-04 07:06:02.305955044 +0000
++++ nvidia-610.57.04/nvidia/os-interface.c	2026-12-09 05:22:07.009859902 +0000
+@@ -2817,7 +2817,14 @@
+ 
+ void* NV_API_CALL os_dmem_cgroup_register_region(NvU64 size, const char *name)
+ {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    struct dmem_cgroup_init init = {
++        .size = size,
++    };
++    void *region = dmem_cgroup_register_region(&init, "%s", name);
++#else
+     void *region = dmem_cgroup_register_region(size, name);
++#endif
+     if (IS_ERR(region))
+     {
+         return NULL;
+--- nvidia-610.57.04.orig/nvidia-uvm/uvm_hmm.c	2026-09-04 07:06:02.338400100 +0000
++++ nvidia-610.57.04/nvidia-uvm/uvm_hmm.c	2026-12-09 05:22:07.010559464 +0000
+@@ -4020,10 +4020,17 @@
+     // remote mapping.
+     // TODO: Bug 3660968: add support for file-backed migrations.
+     // TODO: Bug 3368756: add support for transparent huge page migrations.
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    return !vma_is_anonymous(vma) ||
++           !vma_is_mm_backed(vma) ||
++           vma_is_dax(vma) ||
++           vma_is_hugetlb(vma);
++#else
+     return !vma_is_anonymous(vma) ||
+            (vma->vm_flags & VM_SPECIAL) ||
+            vma_is_dax(vma) ||
+            is_vm_hugetlb_page(vma);
++#endif
+ }
+ 
+ #endif // UVM_IS_CONFIG_HMM()
+--- nvidia-610.57.04.orig/nvidia-drm/nvidia-drm-drv.c	2026-09-04 07:06:02.351003776 +0000
++++ nvidia-610.57.04/nvidia-drm/nvidia-drm-drv.c	2026-12-09 05:22:07.010961231 +0000
+@@ -64,8 +64,12 @@
+ #endif
+ 
+ #if defined(NV_DRM_FBDEV_AVAILABLE)
++#if __has_include(<drm/clients/drm_fbdev_helper.h>)
++#include <drm/clients/drm_fbdev_helper.h>
++#else
+ #include <drm/drm_fb_helper.h>
+ #endif
++#endif
+ 
+ #if defined(NV_DRM_DRM_CLIENT_SETUP_H_PRESENT)
+ #include <drm/drm_client_setup.h>
+--- nvidia-610.57.04.orig/nvidia-drm/nvidia-drm-crtc.c	2026-09-04 07:06:02.351360866 +0000
++++ nvidia-610.57.04/nvidia-drm/nvidia-drm-crtc.c	2026-12-09 05:23:09.893427781 +0000
+@@ -1,3 +1,4 @@
++#include <linux/version.h>
+ /*
+  * Copyright (c) 2015-2025, NVIDIA CORPORATION. All rights reserved.
+  *
+@@ -2056,6 +2057,21 @@
+  *
+  * Allocate an empty DRM plane state.
+  */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++static struct drm_plane_state *
++nv_drm_plane_atomic_create_state(struct drm_plane *plane)
++{
++    struct nv_drm_plane_state *nv_plane_state =
++        nv_drm_calloc(1, sizeof(*nv_plane_state));
++
++    if (!nv_plane_state) {
++        return NULL;
++    }
++
++    __drm_atomic_helper_plane_state_init(&nv_plane_state->base, plane);
++    return &nv_plane_state->base;
++}
++#else
+ static void nv_drm_plane_atomic_reset(struct drm_plane *plane)
+ {
+     struct nv_drm_plane_state *nv_plane_state =
+@@ -2080,6 +2096,7 @@
+         kfree(nv_plane_state);
+     }
+ }
++#endif
+ 
+ 
+ static struct drm_plane_state *
+@@ -2197,7 +2214,11 @@
+     .update_plane           = drm_atomic_helper_update_plane,
+     .disable_plane          = drm_atomic_helper_disable_plane,
+     .destroy                = nv_drm_plane_destroy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    .atomic_create_state    = nv_drm_plane_atomic_create_state,
++#else
+     .reset                  = nv_drm_plane_atomic_reset,
++#endif
+     .atomic_get_property    = nv_drm_plane_atomic_get_property,
+     .atomic_set_property    = nv_drm_plane_atomic_set_property,
+     .atomic_duplicate_state = nv_drm_plane_atomic_duplicate_state,
+@@ -2290,6 +2311,20 @@
+  *
+  * Allocate an empty DRM crtc state.
+  */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++static struct drm_crtc_state *
++nv_drm_atomic_crtc_create_state(struct drm_crtc *crtc)
++{
++    struct nv_drm_crtc_state *nv_state = nv_drm_crtc_state_alloc();
++
++    if (!nv_state) {
++        return NULL;
++    }
++
++    __drm_atomic_helper_crtc_state_init(&nv_state->base, crtc);
++    return &nv_state->base;
++}
++#else
+ static void nv_drm_atomic_crtc_reset(struct drm_crtc *crtc)
+ {
+     struct nv_drm_crtc_state *nv_state = nv_drm_crtc_state_alloc();
+@@ -2313,6 +2348,7 @@
+         kfree(nv_state);
+     }
+ }
++#endif
+ 
+ /**
+  * nv_drm_atomic_crtc_duplicate_state - crtc state duplicate hook
+@@ -2459,7 +2495,11 @@
+ static struct drm_crtc_funcs nv_crtc_funcs = {
+     .set_config             = drm_atomic_helper_set_config,
+     .page_flip              = drm_atomic_helper_page_flip,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    .atomic_create_state    = nv_drm_atomic_crtc_create_state,
++#else
+     .reset                  = nv_drm_atomic_crtc_reset,
++#endif
+     .destroy                = nv_drm_crtc_destroy,
+     .atomic_get_property    = nv_drm_atomic_crtc_get_property,
+     .atomic_set_property    = nv_drm_atomic_crtc_set_property,
+--- nvidia-610.57.04.orig/nvidia-drm/nvidia-drm-connector.c	2026-09-04 07:06:02.351854321 +0000
++++ nvidia-610.57.04/nvidia-drm/nvidia-drm-connector.c	2026-12-09 05:23:09.898365311 +0000
+@@ -1,3 +1,4 @@
++#include <linux/version.h>
+ /*
+  * Copyright (c) 2015, NVIDIA CORPORATION. All rights reserved.
+  *
+@@ -264,6 +265,21 @@
+     return status;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++static struct drm_connector_state *
++nv_drm_connector_atomic_create_state(struct drm_connector *connector)
++{
++    struct nv_drm_connector_state *nv_connector_state =
++            nv_drm_calloc(1, sizeof(*nv_connector_state));
++
++    if (!nv_connector_state) {
++        return NULL;
++    }
++
++    __drm_atomic_helper_connector_state_init(&nv_connector_state->base, connector);
++    return &nv_connector_state->base;
++}
++#else
+ static void nv_drm_connector_reset(struct drm_connector *connector)
+ {
+     struct nv_drm_connector_state  * nv_connector_state =
+@@ -283,6 +299,7 @@
+ 
+     __drm_atomic_helper_connector_reset(connector, &nv_connector_state->base);
+ }
++#endif
+ 
+ static struct drm_connector_state* nv_drm_connector_atomic_duplicate_state(struct drm_connector *connector)
+ {
+@@ -368,7 +385,11 @@
+ 
+ static struct drm_connector_funcs nv_connector_funcs = {
+     .destroy                = nv_drm_connector_destroy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    .atomic_create_state    = nv_drm_connector_atomic_create_state,
++#else
+     .reset                  = nv_drm_connector_reset,
++#endif
+     .force                  = __nv_drm_connector_force,
+     .detect                 = nv_drm_connector_detect,
+     .fill_modes             = drm_helper_probe_single_connector_modes,
+--- nvidia-610.57.04.orig/nvidia-drm/nvidia-drm-fence.c	2026-09-04 07:06:02.352415273 +0000
++++ nvidia-610.57.04/nvidia-drm/nvidia-drm-fence.c	2026-12-09 05:23:09.900383694 +0000
+@@ -1,3 +1,4 @@
++#include <linux/version.h>
+ /*
+  * Copyright (c) 2016-2025, NVIDIA CORPORATION. All rights reserved.
+  *
+@@ -367,9 +368,15 @@
+ 
+     spin_lock_init(&nv_fence->lock);
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    dma_fence_init(&nv_fence->base, &nv_drm_gem_prime_fence_ops,
++                   &nv_fence->lock, nv_prime_fence_context->base.context,
++                   seqno, 0);
++#else
+     dma_fence_init(&nv_fence->base, &nv_drm_gem_prime_fence_ops,
+                    &nv_fence->lock, nv_prime_fence_context->base.context,
+                    seqno);
++#endif
+ 
+     /* The context maintains a reference to any pending fences. */
+     dma_fence_get(&nv_fence->base);
+@@ -1457,9 +1464,15 @@
+ #endif
+ 
+     /* Initializes the fence with one reference (for the caller) */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++    dma_fence_init(fence, &nv_drm_semsurf_fence_ops,
++                   &nv_fence->lock,
++                   ctx->base.context, wait_value, BIT(DMA_FENCE_FLAG_SEQNO64_BIT));
++#else
+     dma_fence_init(fence, &nv_drm_semsurf_fence_ops,
+                    &nv_fence->lock,
+                    ctx->base.context, wait_value);
++#endif
+ 
+     __nv_drm_semsurf_ctx_add_pending(ctx, nv_fence, timeout_value_ms);
+ 
